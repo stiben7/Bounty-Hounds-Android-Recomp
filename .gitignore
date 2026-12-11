@@ -7,3 +7,15 @@ __pycache__/
 lbn_map.txt
 *.spv
 runtime/gpu/shaders.h
+# game-derived files: never commit
+*.png
+*.PNG
+*.pmf
+*.PMF
+*.at3
+*.sfo
+*.SFO
+image.bin
+disc/
+save/
+frame*.txt

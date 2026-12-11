@@ -1,30 +1,59 @@
-# Bounty Hounds native recomp (PSP → arm64 Android)
+# Bounty Hounds Android Recomp (PSP → native arm64 Android)
 
-Static recompiler: MIPS Allegrex `BOOT.BIN` → C → native arm64. No emulator, no interpreter.
-**Never commit `generated/`**: it is derived from the game's code (it's gitignored).
+An experimental native Android port of the PSP game **Bounty Hounds**, made by static
+recompilation: the game's MIPS (Allegrex) `BOOT.BIN` is translated to C and compiled for
+arm64. There is no emulator and no interpreter. The PSP's hardware and system software
+are replaced by a native runtime: Vulkan graphics, AAudio sound, FFmpeg decoding for
+ATRAC3+ music and PSMF cutscenes, and a high-level kernel.
 
-## Layout
-- `tools/psprecomp/elf.py`: loads the PRX-style ELF, applies PSP relocations at base 0x08804000, reads imports/exports.
-- `tools/psprecomp/analyze.py`: finds functions (entry, jal targets, relocated code pointers) and switch tables (via the relocated table and its slti/sltiu bound). Merges hand-written asm that shares tails into multi-entry clusters.
-- `tools/psprecomp/codegen.py`: translates instructions to C: integer, FPU, Allegrex extras (ext/ins/seb/seh/wsbh/rotr/min/max/madd/clz), delay slots, branch-likely, switch dispatch. VFPU goes to `vfpu_exec`.
-- `tools/psprecomp/generate.py`: writes `generated/` (funcs_*.c, funcs.h, func_table.c, imports.c, image.bin, recomp_info.json).
-- `runtime/`: native runtime (`recomp.h` memory model + helpers, `main.c` loader, dispatch, HLE stubs).
+> **This repository contains no game code or data.** You need your own legally obtained
+> copy of Bounty Hounds (USA, ULUS10161). Everything derived from the game (`generated/`,
+> `image.bin`, `lbn_map.txt`, extracted files, the app icon) is made locally from your
+> dump and is gitignored. Never commit or share it.
 
-## Build and run on the phone
+## Status
+Playable on a Snapdragon 8 Gen 2 phone at 60 FPS:
+- 3D gameplay, characters, lighting, glow and depth of field, HUD
+- Music, sound effects, voiced cutscenes and FMV movies
+- Rendering at up to 4× (1920×1088), with optional 2×/4× texture and UI upscaling (Scale2x)
+- Settings overlay (floating gear): resolution, texture upscaling, filtering, post effects,
+  volume, performance stats, gear size and opacity
+
+Still to do: better touch controls, texture replacement packs.
+
+## What you need
+- Your Bounty Hounds ISO, plus its files extracted so that `PSP_GAME/` sits in `../disc/`
+- Android SDK with NDK 27.2, build-tools 36 and a platform jar; JDK (Android Studio's JBR)
+- Python 3 with Pillow
+- FFmpeg n7.1 source, built for arm64 as static libavcodec/libavutil in `../third_party/ffmpeg`
+  (only the `h264`, `atrac3p` and `atrac3pal` decoders and the `h264` parser)
+- An arm64 Android phone with Vulkan 1.1
+
+## Build
+Run from Git Bash on Windows (set `ANDROID_SDK` if your SDK is not in `%LOCALAPPDATA%\Android\Sdk`).
+
 ```bash
-cd tools && python -m psprecomp.generate <path>/PSP_GAME/SYSDIR/BOOT.BIN ../generated && cd ..
-./build_android.sh                       # NDK clang, aarch64-linux-android24, ~30 s
-export MSYS_NO_PATHCONV=1                # Git Bash: keep /data/local/tmp paths intact
-adb push build/android-arm64/bountyhounds generated/image.bin /data/local/tmp/bh/
-adb shell "cd /data/local/tmp/bh && chmod 755 bountyhounds && ./bountyhounds image.bin 400"
+# 1. recompile your BOOT.BIN to C (writes generated/, which stays local)
+cd tools && python -m psprecomp.generate ../../disc/PSP_GAME/SYSDIR/BOOT.BIN ../generated && cd ..
+
+# 2. map the disc's raw sectors to files
+python tools/iso_lbn_map.py <your>.iso lbn_map.txt
+
+# 3. build the APK (the launcher icon is made from your disc's ICON0.PNG)
+./build_apk.sh
+
+# 4. install, then copy your own files to the app's data folder
+export MSYS_NO_PATHCONV=1
+D=/sdcard/Android/data/io.github.stiben7.bhrecomp/files
+adb install -r build/apk/bhrecomp.apk
+adb push generated/image.bin lbn_map.txt $D/
+adb push ../disc $D/disc
 ```
 
-## Status (2026-12-12): milestone 1 done
-- 6,813 functions / 7,031 entry points, 126 switch tables, 0 unresolved branches, 667 VFPU sites, 5 `jal 0` (unlinked weak symbols).
-- Compiles cleanly for arm64. On the phone, `module_start` runs with correct SDK/compiler-version and create/start-thread calls.
-- The main thread starts, calls `sceKernelAllocPartitionMemory(2, 18.5 MB)`, then stops at the first VFPU instruction (`mtv` at 0x089e7a28).
-
-## Next (milestone 2)
-- NID → name table and real kernel HLE: memory partitions, a thread scheduler (pthread baton or fibers), semaphores/event flags, callbacks.
-- VFPU instructions (implement as reached; 667 sites).
-- IoFileMgr on the extracted disc, then sceDisplay/sceGe → Vulkan.
+## Layout
+- `tools/psprecomp/`: the recompiler (ELF/relocation loader, function and switch-table analysis, MIPS → C codegen)
+- `tools/iso_lbn_map.py`: ISO9660 extent table for raw-sector reads
+- `tools/make_icon.py`: launcher icon from your own `ICON0.PNG`
+- `runtime/`: native runtime: memory model, kernel/threads, HLE modules, VFPU, audio (`sas.c`, `atrac.c`), movies (`mpeg.c`)
+- `runtime/gpu/`: GE command processor (`ge.c`) and Vulkan backend (`gpu_vk.c`), shaders, texture upscaler
+- `android/`: NativeActivity entry point and the Java settings overlay
