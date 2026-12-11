@@ -1,0 +1,11 @@
+/* Backend for the command-line build: decodes everything, draws nothing. */
+#include "gpu.h"
+
+static uint64_t g_frames;
+int gpu_tex_has(uint64_t key) { (void)key; return 0; }
+int gpu_rt_live(uint32_t addr) { (void)addr; return 0; }
+int gpu_zb_live(uint32_t addr) { (void)addr; return 0; }
+void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) { (void)d; (void)v; (void)count; }
+void gpu_display(uint32_t addr, uint32_t stride, uint32_t format) { (void)addr; (void)stride; (void)format; g_frames++; }
+void gpu_memory_written(uint32_t addr, uint32_t size) { (void)addr; (void)size; }
+uint64_t gpu_frame(void) { return g_frames; }
