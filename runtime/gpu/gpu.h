@@ -65,9 +65,12 @@ typedef struct {
     float render_scale;         /* internal resolution multiplier (1 = native 480x272) */
     int linear_filter;          /* force bilinear on nearest-filtered textures */
     int vsync;
+    int post_fx;                /* game glow / depth-blur passes on */
+    int tex_scale;              /* UI/texture upscaling: 1 off, 2 or 4 (Scale2x) */
 } GpuSettings;
 
 extern GpuSettings g_gpu_settings;
+extern uint32_t g_gpu_debug_rt;     /* debug: present this render target instead of the frame */
 
 /* backend */
 int gpu_tex_has(uint64_t key);

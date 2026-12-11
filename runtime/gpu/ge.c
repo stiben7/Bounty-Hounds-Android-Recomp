@@ -26,12 +26,29 @@ static uint64_t g_clut_hash;
 static uint64_t g_frame_seen = ~0ull;
 static FILE *g_dump;
 static int g_dump_n, g_draws3d, g_auto_dumped;
+/* debug: <dir>/debug_draws holds "first last": only draws in that range are rendered */
+static int g_dbg_first, g_dbg_last, g_frame_draws, g_dbg_tick;
+static int g_cull_mode;   /* debug: 0 = normal, 1 = flipped, 2 = off */
 
 void ge_frame_end(const char *dir) {
     char path[600], trig[600];
     if (g_dump) { fclose(g_dump); g_dump = 0; fprintf(stderr, "[ge] frame dump written (%d draws)\n", g_dump_n); return; }
     int n3d = g_draws3d;
     g_draws3d = 0;
+    g_frame_draws = 0;
+    if (++g_dbg_tick % 30 == 0) {
+        char dp[600];
+        snprintf(dp, sizeof dp, "%s/debug_draws", dir);
+        FILE *df = fopen(dp, "r");
+        int a = 0, b = 0;
+        unsigned rt = 0;
+        int var = 1;
+        if (df) { if (fscanf(df, "%d %d %x %d", &a, &b, &rt, &var) < 2) a = b = 0; fclose(df); }
+        { extern int g_vfpu_variant; g_vfpu_variant = var & 1; }
+        g_cull_mode = (var >> 1) & 3;
+        g_dbg_first = a; g_dbg_last = b;
+        g_gpu_debug_rt = rt;
+    }
     snprintf(trig, sizeof trig, "%s/dump_frame", dir);
     if (access(trig, 0) == 0) remove(trig);
     else if (n3d >= 30 && g_auto_dumped < 2) g_auto_dumped++;     /* first 3D scenes dump themselves */
@@ -41,7 +58,7 @@ void ge_frame_end(const char *dir) {
     g_dump_n = 0;
 }
 
-GpuSettings g_gpu_settings = {2.0f, 0, 1};
+GpuSettings g_gpu_settings = {4.0f, 0, 1, 1, 4};
 
 static float f24(uint32_t v) { uint32_t u = v << 8; float f; memcpy(&f, &u, 4); return f; }
 
@@ -668,6 +685,24 @@ static void prim(uint32_t arg) {
         break;
     }
 #undef V
+    /* backface culling (GE 0x1D enable, 0x9B direction) */
+    if (topo == GPU_TRIANGLES && type != 6 && !f.through && (R[0x1D] & 1) && g_cull_mode != 2) {
+        int want = (int)(R[0x9B] & 1) ^ g_cull_mode, m = 0;
+        for (int i = 0; i + 2 < n; i += 3) {
+            GpuVertex *t = &g_out[i];
+            int keep = 1;
+            if (t[0].w > 0 && t[1].w > 0 && t[2].w > 0) {
+                float ax = t[0].x / t[0].w, ay = t[0].y / t[0].w;
+                float bx = t[1].x / t[1].w - ax, by = t[1].y / t[1].w - ay;
+                float cx = t[2].x / t[2].w - ax, cy = t[2].y / t[2].w - ay;
+                float area = bx * cy - by * cx;
+                keep = want ? area >= 0 : area <= 0;
+            }
+            if (keep) { if (m != i) { g_out[m] = t[0]; g_out[m + 1] = t[1]; g_out[m + 2] = t[2]; } m += 3; }
+        }
+        n = m;
+        if (!n) return;
+    }
     if (flat && topo == GPU_TRIANGLES && type != 6)
         for (int i = 0; i + 2 < n; i += 3) { g_out[i].c0 = g_out[i + 1].c0 = g_out[i + 2].c0; g_out[i].c1 = g_out[i + 1].c1 = g_out[i + 2].c1; }
     if (!f.through) g_draws3d++;
@@ -678,11 +713,28 @@ static void prim(uint32_t arg) {
                 dr.blend_op, dr.blend_fixa, dr.blend_fixb, dr.depth_test, dr.depth_func, dr.depth_write, dr.color_mask, dr.tex_mode, tex_addr(0),
                 R[0xC3] & 15, tw, th, tex_bufw(0), R[0xC9], R[0x17] & 1, R[0x1F] & 1, f24(R[0xCD]), f24(R[0xCE]), R[0xCF],
                 dr.scissor[0], dr.scissor[1], dr.scissor[2], dr.scissor[3], R[0x55], R[0x58] & 255, R[0x56], R[0x54], R[0x5C], R[0x53]);
+        if (dr.flags & GF_DEPAL) {
+            int cf = R[0xC5] & 3, cnt = cf == 3 ? 256 : 512;
+            fprintf(g_dump, "   depal clutmode %06x shift %u mask %02x start %u cf %d pal:", R[0xC5], dr.depal & 31, (dr.depal >> 8) & 255,
+                    (dr.depal >> 16) & 31, cf);
+            for (int i = 0; i < cnt; i++) fprintf(g_dump, "%s%08x", i % 16 ? " " : "\n     ", dr.clut_rgba[i]);
+            fprintf(g_dump, "\n");
+        }
         for (int i = 0; i < n && i < 3; i++) {
             const GpuVertex *q = &g_out[i];
             const DVert *d = &g_dv[g_idx[i] - lo];
             fprintf(g_dump, "   v pos %g %g %g -> clip %g %g %g %g uv %g %g c0 %08x c1 %08x fog %g | col %g %g %g %g\n",
                     d->pos[0], d->pos[1], d->pos[2], q->x, q->y, q->z, q->w, q->u, q->v, q->c0, q->c1, q->fog, d->col[0], d->col[1], d->col[2], d->col[3]);
+        }
+        if (f.wt && g_dump_n < 120) {
+            fprintf(g_dump, "   skin nw %d bone_i %d world %g %g %g %g %g %g %g %g %g | %g %g %g\n", f.nw, g_bone_i,
+                    g_world[0], g_world[1], g_world[2], g_world[3], g_world[4], g_world[5], g_world[6], g_world[7], g_world[8], g_world[9], g_world[10], g_world[11]);
+            for (int b = 0; b < f.nw; b++)
+                fprintf(g_dump, "   bone%d %g %g %g | %g %g %g | %g %g %g | %g %g %g\n", b, g_bone[b * 12], g_bone[b * 12 + 1], g_bone[b * 12 + 2],
+                        g_bone[b * 12 + 3], g_bone[b * 12 + 4], g_bone[b * 12 + 5], g_bone[b * 12 + 6], g_bone[b * 12 + 7], g_bone[b * 12 + 8],
+                        g_bone[b * 12 + 9], g_bone[b * 12 + 10], g_bone[b * 12 + 11]);
+            for (int i = 0; i < 3 && i <= hi - lo; i++)
+                fprintf(g_dump, "   w %g %g %g %g\n", g_dv[i].w[0], g_dv[i].w[1], g_dv[i].w[2], g_dv[i].w[3]);
         }
         if (g_dump_n == 1 || (g_dump_n % 50) == 0)
             fprintf(g_dump, "   world %g %g %g %g | view %g %g %g %g | proj %g %g %g %g %g | vp %g %g %g c %g %g %g off %d %d\n",
@@ -690,6 +742,8 @@ static void prim(uint32_t arg) {
                     g_proj[0], g_proj[5], g_proj[10], g_proj[11], g_proj[14], f24(R[0x42]), f24(R[0x43]), f24(R[0x44]),
                     f24(R[0x45]), f24(R[0x46]), f24(R[0x47]), R[0x4C], R[0x4D]);
     }
+    g_frame_draws++;
+    if (g_dbg_last && (g_frame_draws < g_dbg_first || g_frame_draws > g_dbg_last)) return;
     if (n) gpu_draw(&dr, g_out, n);
 }
 

@@ -22,6 +22,7 @@
 
 #include "../recomp.h"
 #include "gpu.h"
+#include "upscale.h"
 #include "gpu_vk.h"
 #include "shaders.h"
 
@@ -35,7 +36,7 @@
 #define MAX_RT 32
 #define MAX_PIPE 512
 
-typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; uint64_t key; uint64_t last; int used; } Tex;
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; uint64_t key; uint64_t last; int used, scaled; } Tex;
 typedef struct {
     int used;
     uint32_t addr, stride, format;
@@ -573,7 +574,10 @@ static Tex *find_tex(uint64_t key) {
     return 0;
 }
 
-int gpu_tex_has(uint64_t key) { return V.ready && find_tex(key) != 0; }
+/* the cache key includes the upscaling factor, so changing it rebuilds textures */
+static uint64_t scaled_key(uint64_t key) { return key ^ ((uint64_t)g_gpu_settings.tex_scale * 0x9E3779B97F4A7C15ull); }
+
+int gpu_tex_has(uint64_t key) { return V.ready && find_tex(scaled_key(key)) != 0; }
 
 int gpu_zb_live(uint32_t addr) {
     if (!V.ready) return 0;
@@ -612,6 +616,7 @@ static void upload_rgba(Tex *t, int w, int h, const uint32_t *rgba, int fresh) {
 }
 
 static Tex *create_tex(uint64_t key, int w, int h, const uint32_t *rgba) {
+    if (frame()->stageoff + (uint32_t)(w * h * 4) > STAGE_SIZE) return 0;      /* upload next frame instead */
     uint32_t hsh = (uint32_t)(key ^ (key >> 32)) % MAX_TEX;
     Tex *t = 0, *oldest = 0;
     for (int i = 0; i < 64; i++) {
@@ -626,7 +631,7 @@ static Tex *create_tex(uint64_t key, int w, int h, const uint32_t *rgba) {
     }
     make_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                VK_IMAGE_ASPECT_COLOR_BIT, &t->img, &t->mem, &t->view);
-    t->used = 1; t->key = key; t->w = w; t->h = h; t->last = V.frame_no;
+    t->used = 1; t->scaled = 0; t->key = key; t->w = w; t->h = h; t->last = V.frame_no;
     upload_rgba(t, w, h, rgba, 1);
     return t;
 }
@@ -816,6 +821,7 @@ static void reinterpret_into(RT *r) {
     r->seq = ++V.seq;
 }
 
+uint32_t g_gpu_debug_rt;
 static VkImageView g_last_view;
 static VkSampler g_last_sampler;
 static VkDescriptorSet g_last_set;
@@ -836,6 +842,8 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     RT *src_rt = 0;
     VkImageView clut_view = 0;
     int depal = (d->flags & GF_DEPAL) != 0, depth_src = (d->flags & GF_DEPTHSRC) != 0;
+    /* post effects off: skip passes that read a render target back into the frame */
+    if (!g_gpu_settings.post_fx && (d->flags & GF_TEX) && d->tex_mode == GPU_TEX_RT && (depal || find_rt(d->tex_rt_addr))) return;
     if (d->flags & GF_TEX) {
         if (d->tex_mode == GPU_TEX_RT) {
             if (depth_src) {
@@ -845,7 +853,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
             if (src_rt && src_rt->drawn_frame + 2 < V.frame_no) src_rt = 0;   /* stale: use memory */
         }
         if (depal) {
-            if (!src_rt || src_rt == V.cur_rt && !depth_src) return;          /* nothing sensible to read */
+            if (!src_rt) return;                                               /* nothing sensible to read */
             uint64_t ck = d->clut_key ^ 0xC1C1C1C1C1C1C1C1ull;
             Tex *ct = find_tex(ck);
             if (!ct) ct = create_tex(ck, 512, 1, d->clut_rgba);
@@ -854,14 +862,26 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
             clut_view = ct->view;
             sidx = 4;                                                          /* nearest: indices must not blend */
         }
-        if (src_rt && (src_rt != V.cur_rt || depal)) {
+        /* compare with this draw's target, not the previous draw's (V.cur_rt) */
+        if (src_rt && (src_rt->addr != d->fb_addr || src_rt->stride != d->fb_stride || depal)) {
             uvscale[0] = (float)d->tex_w / (float)src_rt->stride;
             uvscale[1] = (float)d->tex_h / (float)GPU_RT_H;
         } else {
             src_rt = 0;
-            Tex *t = find_tex(d->tex_key);
-            if (!t && d->tex_rgba) t = create_tex(d->tex_key, d->tex_w, d->tex_h, d->tex_rgba);
-            if (t) { t->last = V.frame_no; view = t->view; }
+            uint64_t key = scaled_key(d->tex_key);
+            Tex *t = find_tex(key);
+            if (!t && d->tex_rgba) {
+                int f = g_gpu_settings.tex_scale, ow, oh;
+                if (f > 1 && (int64_t)d->tex_w * d->tex_h * f * f * 4 > (8 << 20)) f = 2;   /* keep big textures cheap */
+                uint32_t *up = f > 1 && d->tex_w * d->tex_h <= 512 * 512 ? upscale_rgba(d->tex_rgba, d->tex_w, d->tex_h, f, &ow, &oh) : 0;
+                t = up ? create_tex(key, ow, oh, up) : create_tex(key, d->tex_w, d->tex_h, d->tex_rgba);
+                if (t) t->scaled = up != 0;
+                free(up);
+            }
+            if (t) {
+                t->last = V.frame_no; view = t->view;
+                if (t->scaled) sidx |= 3;                                     /* smooth the upscaled art */
+            }
         }
     }
 
@@ -979,6 +999,7 @@ void gpu_display(uint32_t addr, uint32_t stride, uint32_t format) {
     addr = (addr & 0x001FFFFFu) | 0x04000000u;
     RT *r = find_rt(addr);
     int use_rt = r && r->drawn_frame == V.frame_no;
+    if (g_gpu_debug_rt) { RT *d = find_rt(g_gpu_debug_rt); if (d) { r = d; use_rt = 1; } }
     if (!use_rt) upload_display(addr, stride ? stride : 512, format);
 
     uint32_t img = 0;

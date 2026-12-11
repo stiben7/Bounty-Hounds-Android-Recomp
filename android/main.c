@@ -17,6 +17,24 @@
 #include "../runtime/gpu/gpu_vk.h"
 #include "../runtime/audio.h"
 #include "../runtime/hle.h"
+#include "../runtime/gpu/gpu.h"
+#include <jni.h>
+
+/* settings bridge for GameActivity.java (the settings panel) */
+JNIEXPORT void JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeSet(JNIEnv *env, jclass cls, jint id, jfloat v) {
+    (void)env; (void)cls;
+    switch (id) {
+    case 0: if (v >= 1 && v <= 4) g_gpu_settings.render_scale = v; break;
+    case 1: g_gpu_settings.tex_scale = v >= 4 ? 4 : v >= 2 ? 2 : 1; break;
+    case 2: g_gpu_settings.linear_filter = v != 0; break;
+    case 4: g_gpu_settings.post_fx = v != 0; break;
+    case 3: g_audio_volume = v < 0 ? 0 : v > 1 ? 1 : v; break;
+    }
+}
+JNIEXPORT jlong JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeFrames(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jlong)g_hle_stats.frames;
+}
 
 int bh_main(int argc, char **argv);
 

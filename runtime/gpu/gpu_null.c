@@ -9,3 +9,5 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) { (void)d; (void)
 void gpu_display(uint32_t addr, uint32_t stride, uint32_t format) { (void)addr; (void)stride; (void)format; g_frames++; }
 void gpu_memory_written(uint32_t addr, uint32_t size) { (void)addr; (void)size; }
 uint64_t gpu_frame(void) { return g_frames; }
+
+uint32_t g_gpu_debug_rt;

@@ -87,6 +87,10 @@ static void write_mtx(Ctx *c, const float m[16], int n, int reg) {
         for (int i = 0; i < n; i++) c->v[r[j * 4 + i]] = m[j * 4 + i];
 }
 
+/* debug A/B switch (set from <data>/debug_draws): bit 0 = vtfm uses the
+   source matrix transposed, like vmmul does */
+int g_vfpu_variant = 1;
+
 static void reset_prefixes(Ctx *c) {
     c->vfpu_ctrl[CTL_SPFX] = PFX_IDENT;
     c->vfpu_ctrl[CTL_TPFX] = PFX_IDENT;
@@ -287,7 +291,7 @@ void vfpu_exec(Ctx *c, uint32_t pc, uint32_t w) {
                 case 0x00: d[i] = x; break;
                 case 0x01: d[i] = fabsf(x); break;
                 case 0x02: d[i] = -x; break;
-                case 0x03: d[i] = ((vd & 3) == i) ? 1.0f : 0.0f; break;   /* vidt */
+                case 0x03: d[i] = ((vd & (n >= 3 ? 3 : 1)) == i) ? 1.0f : 0.0f; break;   /* vidt */
                 case 0x04: d[i] = x < 0 ? 0 : (x > 1 ? 1 : x); break;
                 case 0x05: d[i] = x < -1 ? -1 : (x > 1 ? 1 : x); break;
                 case 0x06: d[i] = 0.0f; break;
@@ -437,7 +441,7 @@ void vfpu_exec(Ctx *c, uint32_t pc, uint32_t w) {
             if (homog) t[vn - 1] = 1.0f;
             for (int i = 0; i < vn; i++) {
                 d[i] = 0;
-                for (int k = 0; k < vn; k++) d[i] += m[k * 4 + i] * t[k];
+                for (int k = 0; k < vn; k++) d[i] += (g_vfpu_variant & 1) ? m[i * 4 + k] * t[k] : m[k * 4 + i] * t[k];
             }
             write_vec(c, d, vn, vd);
         } else if (sub == 4) {                            /* vmscl */
