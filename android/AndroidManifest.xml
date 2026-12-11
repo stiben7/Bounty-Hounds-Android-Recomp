@@ -5,6 +5,7 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
     <application android:label="Bounty Hounds" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:hasCode="true" android:extractNativeLibs="true"
         android:isGame="true" android:requestLegacyExternalStorage="true">
+        <profileable android:shell="true" />
         <activity android:name=".GameActivity" android:exported="true"
             android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" android:launchMode="singleTask">

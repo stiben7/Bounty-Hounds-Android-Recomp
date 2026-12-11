@@ -19,6 +19,11 @@
 #include <string.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
 
 #include "../recomp.h"
 #include "gpu.h"
@@ -33,6 +38,8 @@
 #define VB_SIZE (16u << 20)
 #define STAGE_SIZE (48u << 20)
 #define MAX_TEX 4096
+#define TEX_BUDGET (768ll << 20)     /* GPU memory for cached textures */
+#define UP_RAM_CAP (160ll << 20)     /* finished background results waiting for upload */
 #define MAX_RT 32
 #define MAX_PIPE 512
 
@@ -102,6 +109,7 @@ static struct {
     VkPipeline cur_pipe;
     /* objects */
     Tex tex[MAX_TEX];
+    int64_t tex_bytes;              /* GPU memory held by cached textures */
     RT rt[MAX_RT];
     Pipe pipes[MAX_PIPE];
     Tex white, display;             /* 1x1 white; CPU framebuffer upload */
@@ -429,11 +437,13 @@ static int poll_window(void) {
 
 static Frame *frame(void) { return &V.fr[V.fi]; }
 
+static void tex_flush_if_changed(void);
 static void begin_frame(void) {
     if (V.frame_open) return;
     if (!V.ready) poll_window();
     Frame *f = frame();
     CK(vkWaitForFences(V.dev, 1, &f->fence, VK_TRUE, UINT64_MAX));
+    tex_flush_if_changed();
     CK(vkResetDescriptorPool(V.dev, f->dpool, 0));
     f->vboff = f->stageoff = 0;
     f->upload_used = 0;
@@ -577,7 +587,264 @@ static Tex *find_tex(uint64_t key) {
 /* the cache key includes the upscaling factor, so changing it rebuilds textures */
 static uint64_t scaled_key(uint64_t key) { return key ^ ((uint64_t)g_gpu_settings.tex_scale * 0x9E3779B97F4A7C15ull); }
 
-int gpu_tex_has(uint64_t key) { return V.ready && find_tex(scaled_key(key)) != 0; }
+static Tex *create_tex(uint64_t key, int w, int h, const uint32_t *rgba);
+static uint64_t raw_key(uint64_t key) { return key ^ 0x9E3779B97F4A7C15ull; }   /* factor 1 */
+
+/* ---------------------------------------------- background texture upscaling
+   Upscaling runs on worker threads so a new texture never stalls a frame:
+   it draws at its original size until the upscaled copy is ready. */
+#define UP_JOBS 96
+#define UP_THREADS 3
+typedef struct { uint64_t key, hash; int state, kind, w, h, f, keep, ow, oh; uint32_t *src, *out; } UpJob;   /* state: 0 free 1 queued 2 running 3 done; kind below */
+enum { JOB_UPSCALE, JOB_HD_LOAD, JOB_DUMP };
+static uint32_t *hd_load(uint64_t hash, int *w, int *h);
+static void tex_dump_png(uint64_t hash, const uint32_t *rgba, int w, int h);
+static UpJob g_up[UP_JOBS];
+static pthread_mutex_t g_up_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_up_cv = PTHREAD_COND_INITIALIZER;
+static int g_up_started;
+static int hd_failed(uint64_t h, int add);
+
+/* Textures whose contents keep changing (animated screens, scrolling effects,
+   CPU-drawn images) get a new key every frame. Upscaling, dumping or looking
+   those up in the HD pack would redo the work every frame, so they are drawn
+   as they are. Tracked per texture address. */
+#define VOL_N 1024
+static struct { uint32_t addr; uint64_t key; uint64_t frame; int changes; } g_vol[VOL_N];
+static int tex_volatile(uint32_t addr, uint64_t key, uint64_t frame) {
+    if (!addr) return 0;
+    uint32_t i = (addr >> 4) * 2654435761u % VOL_N;
+    if (g_vol[i].addr != addr) { g_vol[i].addr = addr; g_vol[i].key = key; g_vol[i].frame = frame; g_vol[i].changes = 0; return 0; }
+    if (g_vol[i].key != key) {
+        /* a change counts if the last one was recent; long quiet spells reset it */
+        g_vol[i].changes = frame - g_vol[i].frame < 120 ? g_vol[i].changes + 1 : 1;
+        g_vol[i].key = key; g_vol[i].frame = frame;
+    }
+    return g_vol[i].changes >= 4;
+}
+static int64_t g_up_ram;                 /* bytes held by finished jobs (under g_up_lock) */
+static int g_st_sub[3], g_st_done, g_st_evict, g_st_create;   /* debug counters */
+
+static void *up_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_up_lock);
+    for (;;) {
+        UpJob *j = 0;
+        if (g_up_ram < UP_RAM_CAP)
+            for (int i = 0; i < UP_JOBS && !j; i++) if (g_up[i].state == 1) j = &g_up[i];
+        if (!j) { pthread_cond_wait(&g_up_cv, &g_up_lock); continue; }
+        j->state = 2;
+        pthread_mutex_unlock(&g_up_lock);
+        int ow = 0, oh = 0;
+        uint32_t *out = 0;
+        if (j->kind == JOB_UPSCALE) out = upscale_rgba(j->src, j->w, j->h, j->f, j->keep, &ow, &oh);
+        else if (j->kind == JOB_HD_LOAD) out = hd_load(j->hash, &ow, &oh);
+        else tex_dump_png(j->hash, j->src, j->w, j->h);
+        pthread_mutex_lock(&g_up_lock);
+        free(j->src); j->src = 0;
+        j->out = out; j->ow = ow; j->oh = oh; j->state = 3;
+        if (out) g_up_ram += (int64_t)ow * oh * 4;
+    }
+    return 0;
+}
+
+static int up_pending(uint64_t key) {
+    int r = 0;
+    pthread_mutex_lock(&g_up_lock);
+    for (int i = 0; i < UP_JOBS && !r; i++) if (g_up[i].state && g_up[i].key == key) r = 1;
+    pthread_mutex_unlock(&g_up_lock);
+    return r;
+}
+
+static void up_submit_kind(int kind, uint64_t key, uint64_t hash, const uint32_t *rgba, int w, int h, int f, int keep) {
+    if (!g_up_started) {
+        g_up_started = 1;
+        for (int i = 0; i < UP_THREADS; i++) { pthread_t th; pthread_create(&th, 0, up_worker, 0); pthread_detach(th); }
+    }
+    uint32_t *copy = 0;
+    if (rgba) {
+        copy = malloc((size_t)w * h * 4);
+        if (!copy) return;
+        memcpy(copy, rgba, (size_t)w * h * 4);
+    }
+    pthread_mutex_lock(&g_up_lock);
+    UpJob *j = 0;
+    for (int i = 0; i < UP_JOBS && !j; i++) if (!g_up[i].state) j = &g_up[i];
+    if (j) { *j = (UpJob){key, hash, 1, kind, w, h, f, keep, 0, 0, copy, 0}; g_st_sub[kind]++; pthread_cond_signal(&g_up_cv); }
+    pthread_mutex_unlock(&g_up_lock);
+    if (!j) free(copy);                   /* queue full: try again on a later draw */
+}
+
+/* upload finished jobs (once a frame, within the staging budget) */
+static void up_collect(void) {
+    static uint64_t seen = ~0ull;
+    if (seen == V.frame_no) return;
+    seen = V.frame_no;
+    if (V.frame_no % 300 == 0) {
+        int n = 0;
+        for (int i = 0; i < MAX_TEX; i++) n += V.tex[i].used;
+        LOG("tex: scale %d hd %d | %d cached, %lld MB | jobs up %d hd %d dump %d, done %d | created %d evicted %d | ram %lld MB",
+            g_gpu_settings.tex_scale, g_gpu_settings.tex_hd, n, (long long)(V.tex_bytes >> 20), g_st_sub[0], g_st_sub[1], g_st_sub[2], g_st_done, g_st_create, g_st_evict, (long long)(g_up_ram >> 20));
+        g_st_sub[0] = g_st_sub[1] = g_st_sub[2] = g_st_done = g_st_create = g_st_evict = 0;
+    }
+    pthread_mutex_lock(&g_up_lock);
+    for (int i = 0; i < UP_JOBS; i++) {
+        UpJob *j = &g_up[i];
+        if (j->state != 3) continue;
+        Tex *t = 0;
+        if (j->kind == JOB_DUMP) { j->state = 0; continue; }
+        if (j->kind == JOB_HD_LOAD && !j->out) hd_failed(j->hash, 1);   /* fall back to the original for good */
+        if (j->out && !find_tex(j->key)) {
+            t = create_tex(j->key, j->ow, j->oh, j->out);
+            if (!t) continue;              /* staging full: next frame */
+            t->scaled = 1;
+        }
+        if (j->out) g_up_ram -= (int64_t)j->ow * j->oh * 4;
+        g_st_done++;
+        free(j->out); j->out = 0; j->state = 0;
+    }
+    pthread_cond_broadcast(&g_up_cv);      /* room again for workers held by the RAM cap */
+    pthread_mutex_unlock(&g_up_lock);
+}
+
+/* ------------------------------------------------------- HD texture packs
+   Textures are named by a hash of their decoded pixels (stable across runs):
+   dump/<hash>.png is written for packing, replace/<hash>.bht is loaded.
+   .bht: "BHT1", u32 width, u32 height, then zlib-compressed RGBA8. */
+char g_gpu_tex_dir[512];
+volatile uint64_t g_gpu_video_frame;
+static uint64_t hd_key(uint64_t key) { return key ^ 0xD6E8FEB86659FD93ull; }
+
+static uint64_t content_hash(const uint32_t *p, int w, int h) {
+    uint64_t x = 0xCBF29CE484222325ull ^ ((uint64_t)w << 32 | (uint32_t)h);
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0, n = (size_t)w * h * 4; i < n; i++) x = (x ^ b[i]) * 0x100000001B3ull;
+    return x;
+}
+
+/* sorted list of available replacements, rescanned when the pack is switched on */
+static uint64_t *g_hd_list;
+static int g_hd_count, g_hd_scanned;
+/* replacements that failed to load: never retried until the pack is rescanned */
+#define HD_FAILED_N 4096
+static uint64_t g_hd_failed[HD_FAILED_N];
+static int hd_failed(uint64_t h, int add) {
+    if (!h) h = 1;
+    for (uint32_t i = (uint32_t)h % HD_FAILED_N, n = 0; n < HD_FAILED_N; i = (i + 1) % HD_FAILED_N, n++) {
+        if (g_hd_failed[i] == h) return 1;
+        if (!g_hd_failed[i]) { if (add) g_hd_failed[i] = h; return add; }
+    }
+    return 1;
+}
+static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static void hd_scan(void) {
+    g_hd_scanned = 1;
+    free(g_hd_list); g_hd_list = 0; g_hd_count = 0;
+    memset(g_hd_failed, 0, sizeof g_hd_failed);
+    char d[600];
+    snprintf(d, sizeof d, "%s/replace", g_gpu_tex_dir);
+    DIR *dir = opendir(d);
+    if (!dir) return;
+    int cap = 0;
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        unsigned long long h;
+        char ext[8];
+        if (sscanf(e->d_name, "%16llx.%4s", &h, ext) != 2 || strcmp(ext, "bht")) continue;
+        if (g_hd_count == cap) { cap = cap ? cap * 2 : 256; g_hd_list = realloc(g_hd_list, cap * sizeof *g_hd_list); }
+        g_hd_list[g_hd_count++] = h;
+    }
+    closedir(dir);
+    qsort(g_hd_list, g_hd_count, sizeof *g_hd_list, cmp_u64);
+    fprintf(stderr, "[tex] %d HD replacements in %s\n", g_hd_count, d);
+}
+static int hd_has(uint64_t hash) {
+    return g_hd_count && bsearch(&hash, g_hd_list, g_hd_count, sizeof *g_hd_list, cmp_u64) != 0 && !hd_failed(hash, 0);
+}
+
+static uint32_t *hd_load(uint64_t hash, int *w, int *h) {
+    char path[640];
+    snprintf(path, sizeof path, "%s/replace/%016llx.bht", g_gpu_tex_dir, (unsigned long long)hash);
+    FILE *f = fopen(path, "rb");
+    static int logged;
+    if (!f) { if (logged++ < 10) LOG("hd: cannot open %s (errno %d)", path, errno); return 0; }
+    uint32_t hd[3];
+    uint32_t *out = 0;
+    if (fread(hd, 4, 3, f) == 3 && hd[0] == 0x31544842u && hd[1] && hd[2] && hd[1] <= 4096 && hd[2] <= 4096) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f) - 12;
+        fseek(f, 12, SEEK_SET);
+        uint8_t *z = n > 0 ? malloc((size_t)n) : 0;
+        uLongf sz = (uLongf)hd[1] * hd[2] * 4;
+        out = malloc(sz);
+        if (!z || !out || fread(z, 1, (size_t)n, f) != (size_t)n || uncompress((Bytef *)out, &sz, z, (uLong)n) != Z_OK ||
+            sz != (uLongf)hd[1] * hd[2] * 4) { if (logged++ < 10) LOG("hd: bad data in %s", path); free(out); out = 0; }
+        else { *w = (int)hd[1]; *h = (int)hd[2]; }
+        free(z);
+    }
+    fclose(f);
+    return out;
+}
+
+static void png_chunk(FILE *f, const char *type, const uint8_t *d, uint32_t n) {
+    uint8_t b[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
+    fwrite(b, 1, 4, f);
+    fwrite(type, 1, 4, f);
+    if (n) fwrite(d, 1, n, f);
+    uLong c = crc32(crc32(0, (const Bytef *)type, 4), d, n);
+    uint8_t cb[4] = {(uint8_t)(c >> 24), (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
+    fwrite(cb, 1, 4, f);
+}
+static void tex_dump_png(uint64_t hash, const uint32_t *rgba, int w, int h) {
+    char path[640];
+    snprintf(path, sizeof path, "%s/dump/%016llx.png", g_gpu_tex_dir, (unsigned long long)hash);
+    if (access(path, 0) == 0) return;
+    size_t raw_n = (size_t)(w * 4 + 1) * h;
+    uint8_t *raw = malloc(raw_n);
+    uLongf zn = compressBound((uLong)raw_n);
+    uint8_t *z = malloc(zn);
+    if (raw && z) {
+        for (int y = 0; y < h; y++) { raw[(size_t)y * (w * 4 + 1)] = 0; memcpy(raw + (size_t)y * (w * 4 + 1) + 1, rgba + (size_t)y * w, (size_t)w * 4); }
+        if (compress2(z, &zn, raw, (uLong)raw_n, 6) == Z_OK) {
+            char tmp[660];
+            snprintf(tmp, sizeof tmp, "%s.tmp", path);
+            FILE *f = fopen(tmp, "wb");
+            if (f) {
+                static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+                uint8_t ih[13] = {(uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+                                  (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h, 8, 6, 0, 0, 0};
+                fwrite(sig, 1, 8, f);
+                png_chunk(f, "IHDR", ih, 13);
+                png_chunk(f, "IDAT", z, (uint32_t)zn);
+                png_chunk(f, "IEND", 0, 0);
+                fclose(f);
+                rename(tmp, path);
+            }
+        }
+    }
+    free(raw); free(z);
+}
+
+/* remember dumped hashes so each texture is written once a session */
+#define DUMPED_N 16384
+static uint64_t g_dumped[DUMPED_N];
+static int dumped_mark(uint64_t h) {           /* returns 1 if it was already marked */
+    if (!h) h = 1;
+    for (uint32_t i = (uint32_t)h % DUMPED_N, n = 0; n < DUMPED_N; i = (i + 1) % DUMPED_N, n++) {
+        if (g_dumped[i] == h) return 1;
+        if (!g_dumped[i]) { g_dumped[i] = h; return 0; }
+    }
+    return 1;
+}
+
+int gpu_tex_has(uint64_t key) {
+    if (!V.ready) return 0;
+    if (g_gpu_settings.tex_hd && find_tex(hd_key(key))) return 1;
+    if (g_gpu_settings.tex_hd && up_pending(hd_key(key)) && find_tex(raw_key(key))) return 1;
+    uint64_t sk = scaled_key(key);
+    if (find_tex(sk)) return 1;
+    return sk != raw_key(key) && find_tex(raw_key(key)) && up_pending(sk);   /* drawing the original meanwhile */
+}
 
 int gpu_zb_live(uint32_t addr) {
     if (!V.ready) return 0;
@@ -592,6 +859,7 @@ int gpu_rt_live(uint32_t addr) {
 }
 
 static void free_tex(Tex *t) {
+    V.tex_bytes -= (int64_t)t->w * t->h * 4;
     vkDestroyImageView(V.dev, t->view, 0);
     vkDestroyImage(V.dev, t->img, 0);
     vkFreeMemory(V.dev, t->mem, 0);
@@ -629,8 +897,21 @@ static Tex *create_tex(uint64_t key, int w, int h, const uint32_t *rgba) {
         free_tex(oldest);
         t = oldest;
     }
+    /* GPU budget: drop least recently used textures not needed by frames in flight */
+    while (V.tex_bytes + (int64_t)w * h * 4 > TEX_BUDGET) {
+        Tex *lru = 0;
+        for (int i = 0; i < MAX_TEX; i++) {
+            Tex *c = &V.tex[i];
+            if (c->used && c != t && V.frame_no - c->last >= 60 && (!lru || c->last < lru->last)) lru = c;
+        }
+        if (!lru) break;                   /* everything in use: go over budget rather than thrash */
+        free_tex(lru);
+        g_st_evict++;
+    }
     make_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                VK_IMAGE_ASPECT_COLOR_BIT, &t->img, &t->mem, &t->view);
+    V.tex_bytes += (int64_t)w * h * 4;
+    g_st_create++;
     t->used = 1; t->scaled = 0; t->key = key; t->w = w; t->h = h; t->last = V.frame_no;
     upload_rgba(t, w, h, rgba, 1);
     return t;
@@ -826,6 +1107,21 @@ static VkImageView g_last_view;
 static VkSampler g_last_sampler;
 static VkDescriptorSet g_last_set;
 
+/* HD pack switched or upscaling level changed: drop every cached texture so
+   what is on screen reloads with the new setting (between frames, GPU idle) */
+static void tex_flush_if_changed(void) {
+    static int hd = -1, scale = -1;
+    if (hd == g_gpu_settings.tex_hd && scale == g_gpu_settings.tex_scale) return;
+    int first = hd < 0;
+    hd = g_gpu_settings.tex_hd; scale = g_gpu_settings.tex_scale;
+    if (first || !V.ready) return;
+    vkDeviceWaitIdle(V.dev);
+    int n = 0;
+    for (int i = 0; i < MAX_TEX; i++) if (V.tex[i].used) { free_tex(&V.tex[i]); n++; }
+    g_last_view = VK_NULL_HANDLE; g_last_set = VK_NULL_HANDLE;
+    LOG("texture settings changed: %d cached textures dropped", n);
+}
+
 void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     if (!g_win_current && !V.ready) return;
     begin_frame();
@@ -841,7 +1137,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     VkImageView view = V.white.view;
     RT *src_rt = 0;
     VkImageView clut_view = 0;
-    int depal = (d->flags & GF_DEPAL) != 0, depth_src = (d->flags & GF_DEPTHSRC) != 0;
+    int depal = (d->flags & GF_DEPAL) != 0, depth_src = (d->flags & GF_DEPTHSRC) != 0, scaled = 0;
     /* post effects off: skip passes that read a render target back into the frame */
     if (!g_gpu_settings.post_fx && (d->flags & GF_TEX) && d->tex_mode == GPU_TEX_RT && (depal || find_rt(d->tex_rt_addr))) return;
     if (d->flags & GF_TEX) {
@@ -868,19 +1164,50 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
             uvscale[1] = (float)d->tex_h / (float)GPU_RT_H;
         } else {
             src_rt = 0;
-            uint64_t key = scaled_key(d->tex_key);
-            Tex *t = find_tex(key);
-            if (!t && d->tex_rgba) {
-                int f = g_gpu_settings.tex_scale, ow, oh;
-                if (f > 1 && (int64_t)d->tex_w * d->tex_h * f * f * 4 > (8 << 20)) f = 2;   /* keep big textures cheap */
-                uint32_t *up = f > 1 && d->tex_w * d->tex_h <= 512 * 512 ? upscale_rgba(d->tex_rgba, d->tex_w, d->tex_h, f, &ow, &oh) : 0;
-                t = up ? create_tex(key, ow, oh, up) : create_tex(key, d->tex_w, d->tex_h, d->tex_rgba);
-                if (t) t->scaled = up != 0;
-                free(up);
+            up_collect();
+            static int hd_was;
+            if (g_gpu_settings.tex_hd != hd_was) { hd_was = g_gpu_settings.tex_hd; if (hd_was) hd_scan(); }
+            if (hd_was && !g_hd_scanned) hd_scan();
+            uint64_t key = scaled_key(d->tex_key), hk = hd_key(d->tex_key);
+            Tex *t = hd_was ? find_tex(hk) : 0;
+            if (!t) t = find_tex(key);
+            int anim = !t && tex_volatile(d->tex_addr, d->tex_key, V.frame_no);
+            if (anim) {
+                uint64_t rk = raw_key(d->tex_key);
+                t = find_tex(rk);
+                if (!t && d->tex_rgba) t = create_tex(rk, d->tex_w, d->tex_h, d->tex_rgba);
+            }
+            int video = g_gpu_video_frame && V.frame_no - g_gpu_video_frame < 30;   /* movie playing: its frames are not pack material */
+            if (!t && d->tex_rgba && g_gpu_tex_dir[0] && !video && (hd_was || g_gpu_settings.tex_dump)) {
+                uint64_t ch = content_hash(d->tex_rgba, d->tex_w, d->tex_h);
+                int have_hd = hd_was && hd_has(ch);
+                if (g_gpu_settings.tex_dump && !have_hd && !dumped_mark(ch))
+                    up_submit_kind(JOB_DUMP, 0, ch, d->tex_rgba, d->tex_w, d->tex_h, 1, 1);
+                if (have_hd) {
+                    /* HD replacement: load in the background, draw the original meanwhile */
+                    if (!up_pending(hk)) up_submit_kind(JOB_HD_LOAD, hk, ch, 0, 0, 0, 1, 1);
+                    uint64_t rk = raw_key(d->tex_key);
+                    t = find_tex(rk);
+                    if (!t) t = create_tex(rk, d->tex_w, d->tex_h, d->tex_rgba);
+                }
+            }
+            if (!t) {
+                int f = g_gpu_settings.tex_scale, keep = f < 8 ? f : 8;
+                /* stored size: at most 4 MB and 2048 px a side (beyond screen resolution anyway) */
+                while (keep > 2 && ((int64_t)d->tex_w * d->tex_h * keep * keep * 4 > (4 << 20) || d->tex_w * keep > 2048 || d->tex_h * keep > 2048)) keep >>= 1;
+                if (f > 1 && keep == 2 && (int64_t)d->tex_w * d->tex_h * 16 > (4 << 20)) f = 2;   /* big textures: cheap 2x only */
+                int upscale = f > 1 && d->tex_w * d->tex_h <= 512 * 512;
+                if (upscale) {
+                    /* upscale in the background; draw the original until it is ready */
+                    if (d->tex_rgba && !up_pending(key)) up_submit_kind(JOB_UPSCALE, key, 0, d->tex_rgba, d->tex_w, d->tex_h, f, keep);
+                    uint64_t rk = raw_key(d->tex_key);
+                    t = find_tex(rk);
+                    if (!t && d->tex_rgba) t = create_tex(rk, d->tex_w, d->tex_h, d->tex_rgba);
+                } else if (d->tex_rgba) t = create_tex(key, d->tex_w, d->tex_h, d->tex_rgba);
             }
             if (t) {
                 t->last = V.frame_no; view = t->view;
-                if (t->scaled) sidx |= 3;                                     /* smooth the upscaled art */
+                if (t->scaled) { sidx |= 3; scaled = 1; }                     /* smooth the upscaled art */
             }
         }
     }
@@ -929,6 +1256,14 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
 
     struct { uint32_t flags; float aref, amask; uint32_t depal; float texenv[4], fog[4]; float uvs[2], pad2[2]; } pc;
     pc.flags = d->flags; pc.aref = d->aref; pc.amask = d->amask;
+    if (scaled) {
+        /* upscaled art has soft alpha edges and coloured transparent texels;
+           keep fonts and icons from growing or glowing under other blend setups */
+        int atest = (d->flags & GF_ATEST) != 0, afn = (d->flags >> 8) & 7;
+        int s = d->blend_src, alpha_blend = d->blend && (d->flags & GF_TEXALPHA) && (s == 2 || s == 3 || s == 6 || s == 7);
+        if (atest && (afn == 6 || afn == 7)) pc.flags |= GF_AMID;
+        if ((d->flags & GF_TEXALPHA) && !alpha_blend && !(atest && !d->blend)) pc.flags |= GF_PREMUL;   /* alpha ignored: keep colours as drawn */
+    }
     pc.depal = d->depal | (src_rt ? (src_rt->format & 3) << 24 : 0);
     memcpy(pc.texenv, d->texenv, 16); memcpy(pc.fog, d->fogcolor, 16);
     pc.uvs[0] = uvscale[0]; pc.uvs[1] = uvscale[1]; pc.pad2[0] = pc.pad2[1] = 0;

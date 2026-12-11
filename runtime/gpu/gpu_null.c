@@ -11,3 +11,5 @@ void gpu_memory_written(uint32_t addr, uint32_t size) { (void)addr; (void)size; 
 uint64_t gpu_frame(void) { return g_frames; }
 
 uint32_t g_gpu_debug_rt;
+char g_gpu_tex_dir[512];
+volatile uint64_t g_gpu_video_frame;

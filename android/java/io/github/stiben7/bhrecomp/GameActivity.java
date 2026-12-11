@@ -29,7 +29,7 @@ import android.widget.TextView;
    above it. Settings are saved in SharedPreferences and sent to the native
    side through nativeSet. */
 public class GameActivity extends NativeActivity {
-    static final int SET_RENDER_SCALE = 0, SET_TEX_SCALE = 1, SET_LINEAR = 2, SET_VOLUME = 3, SET_POST_FX = 4;
+    static final int SET_RENDER_SCALE = 0, SET_TEX_SCALE = 1, SET_LINEAR = 2, SET_VOLUME = 3, SET_POST_FX = 4, SET_TEX_DUMP = 5, SET_TEX_HD = 6;
 
     /* NativeActivity loads the library on its own, which Java's JNI lookup does not see */
     static { System.loadLibrary("bhrecomp"); }
@@ -83,6 +83,8 @@ public class GameActivity extends NativeActivity {
         nativeSet(SET_LINEAR, prefs.getBoolean("linear", false) ? 1 : 0);
         nativeSet(SET_VOLUME, prefs.getFloat("volume", 1f));
         nativeSet(SET_POST_FX, prefs.getBoolean("post_fx", true) ? 1 : 0);
+        nativeSet(SET_TEX_HD, prefs.getBoolean("tex_hd", true) ? 1 : 0);
+        nativeSet(SET_TEX_DUMP, prefs.getBoolean("tex_dump", false) ? 1 : 0);
     }
 
     int dp(float v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
@@ -307,11 +309,20 @@ public class GameActivity extends NativeActivity {
             prefs.edit().putFloat("render_scale", scales[i]).apply();
             nativeSet(SET_RENDER_SCALE, scales[i]);
         });
-        final int[] tex = {1, 2, 4};
-        int ti = texScale() == 4 ? 2 : texScale() == 2 ? 1 : 0;
-        segmented(body, "UI & texture upscaling", new String[] {"Off", "2×", "4×"}, ti, i -> {
+        final int[] tex = {1, 2, 4, 8, 16, 32};
+        int ti = 0;
+        for (int i = 0; i < tex.length; i++) if (tex[i] == texScale()) ti = i;
+        segmented(body, "UI & texture upscaling", new String[] {"Off", "2×", "4×", "8×", "16×", "32×"}, ti, i -> {
             prefs.edit().putInt("tex_scale", tex[i]).apply();
             nativeSet(SET_TEX_SCALE, tex[i]);
+        });
+        toggle(body, "HD texture pack (textures/replace)", prefs.getBoolean("tex_hd", true), v -> {
+            prefs.edit().putBoolean("tex_hd", v == 1).apply();
+            nativeSet(SET_TEX_HD, v);
+        });
+        toggle(body, "Dump textures for packs (textures/dump)", prefs.getBoolean("tex_dump", false), v -> {
+            prefs.edit().putBoolean("tex_dump", v == 1).apply();
+            nativeSet(SET_TEX_DUMP, v);
         });
         toggle(body, "Smooth texture filtering", prefs.getBoolean("linear", false), v -> {
             prefs.edit().putBoolean("linear", v == 1).apply();

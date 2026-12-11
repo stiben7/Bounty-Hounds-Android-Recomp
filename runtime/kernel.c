@@ -62,12 +62,28 @@ static int g_exit_requested, g_exit_code;
 
 #define VBLANK_US 16683ull                  /* 59.94 Hz */
 
+/* the scheduler asks for the time on every system call: on arm64 read the
+   CPU's own counter (a few ns) instead of going through clock_gettime */
 uint64_t k_now_us(void) {
+#if defined(__aarch64__)
+    static uint64_t mul;                    /* microseconds per tick, 32.32 fixed point */
+    if (!mul) {
+        uint64_t freq;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq) mul = (uint64_t)(((unsigned __int128)1000000u << 32) / freq);
+    }
+    if (mul) {
+        uint64_t cnt;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+        return (uint64_t)(((unsigned __int128)cnt * mul) >> 32);   /* multiply only, no division */
+    }
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
-uint32_t k_vcount(void) { return (uint32_t)((k_now_us() - g_t0) / VBLANK_US); }
+static uint32_t vcount_at(uint64_t now) { return (uint32_t)((now - g_t0) / VBLANK_US); }
+uint32_t k_vcount(void) { return vcount_at(k_now_us()); }
 
 void k_lock(void) { pthread_mutex_lock(&g_lock); }
 void k_unlock(void) { pthread_mutex_unlock(&g_lock); }
@@ -107,7 +123,7 @@ static void evf_consume(KEvf *e, uint32_t bits, uint32_t mode, uint32_t out_ptr)
 /* lock held: wake every waiter whose condition now holds, and expire timeouts */
 static void check_waits(void) {
     uint64_t now = k_now_us();
-    uint32_t vc = k_vcount();
+    uint32_t vc = vcount_at(now);
     for (int i = 0; i < MAX_THREADS; i++) {
         KThread *t = &g_threads[i];
         if (t->state != T_WAITING) continue;

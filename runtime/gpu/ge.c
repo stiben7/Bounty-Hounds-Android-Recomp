@@ -58,7 +58,7 @@ void ge_frame_end(const char *dir) {
     g_dump_n = 0;
 }
 
-GpuSettings g_gpu_settings = {4.0f, 0, 1, 1, 4};
+GpuSettings g_gpu_settings = {4.0f, 0, 1, 1, 4, 0, 1};
 
 static float f24(uint32_t v) { uint32_t u = v << 8; float f; memcpy(&f, &u, 4); return f; }
 
@@ -74,6 +74,17 @@ void ge_reset(void) {
 static uint64_t hash_bytes(const uint8_t *p, size_t n, uint64_t h) {
     h ^= 0x9E3779B97F4A7C15ull + n;
     size_t i = 0;
+    /* four independent lanes: the multiplies overlap instead of waiting on each other */
+    uint64_t l0 = h, l1 = h ^ 0x632BE59BD9B4E019ull, l2 = h ^ 0x85EBCA77C2B2AE63ull, l3 = h ^ 0xC2B2AE3D27D4EB4Full;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w[4];
+        memcpy(w, p + i, 32);
+        l0 = (l0 ^ w[0]) * 0x100000001B3ull; l0 ^= l0 >> 29;
+        l1 = (l1 ^ w[1]) * 0x100000001B3ull; l1 ^= l1 >> 29;
+        l2 = (l2 ^ w[2]) * 0x100000001B3ull; l2 ^= l2 >> 29;
+        l3 = (l3 ^ w[3]) * 0x100000001B3ull; l3 ^= l3 >> 29;
+    }
+    h = l0 ^ (l1 * 0x9E3779B97F4A7C15ull) ^ (l2 * 0xC2B2AE3D27D4EB4Full) ^ (l3 * 0x165667B19E3779F9ull);
     for (; i + 8 <= n; i += 8) {
         uint64_t w;
         memcpy(&w, p + i, 8);
@@ -209,62 +220,95 @@ static uint32_t pack(const float *c) {
            (uint32_t)(clamp01(c[2]) * 255.0f + 0.5f) << 16 | (uint32_t)(clamp01(c[3]) * 255.0f + 0.5f) << 24;
 }
 
-/* PSP fixed-function lighting, in world space, viewer along +z */
-static void light_vertex(const DVert *d, const float *wpos, float *nrm, float *c0, float *c1) {
-    uint32_t cmat = R[0x53];
-    float mamb[4], mdif[4], mspe[4], emis[3], alamb[4];
-    rgb24(R[0x55], mamb); mamb[3] = (R[0x58] & 255) / 255.0f;
-    rgb24(R[0x56], mdif); mdif[3] = 1;
-    rgb24(R[0x57], mspe); mspe[3] = 1;
-    if (d->has_col) {
-        if (cmat & 1) memcpy(mamb, d->col, sizeof mamb);
-        if (cmat & 2) memcpy(mdif, d->col, sizeof mdif);
-        if (cmat & 4) memcpy(mspe, d->col, sizeof mspe);
-    }
-    rgb24(R[0x54], emis);
-    rgb24(R[0x5C], alamb); alamb[3] = (R[0x5D] & 255) / 255.0f;
-    for (int i = 0; i < 3; i++) { c0[i] = emis[i] + alamb[i] * mamb[i]; c1[i] = 0; }
-    c0[3] = mamb[3] * alamb[3];
-    c1[3] = 1;
-    if (R[0x51] & 1) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
-    float spow = f24(R[0x5B]);
+/* PSP fixed-function lighting, in world space, viewer along +z.
+   Register state is decoded once per draw (light_setup), not per vertex. */
+typedef struct {
+    int on, comp, type;
+    float L[3];                     /* directional: normalised direction */
+    float pos[3], k[3];             /* point / spot: position, attenuation */
+    float sd[3], cut, sexp;         /* spot: normalised direction, cutoff, exponent */
+    float la[3], ld[3], ls[3];
+} LightC;
+static struct {
+    int cmat, flip, sep, any;
+    float mamb[4], mdif[4], mspe[4], emis[3], alamb[4], spow;
+    LightC l[4];
+    /* viewport, folded: clip.x = ax * w + bx * x, ... */
+    float ax, bx, ay, by, az, bz;
+    float uvs[4], fog[2];
+} X;
+
+static void light_setup(void) {
+    X.cmat = R[0x53];
+    rgb24(R[0x55], X.mamb); X.mamb[3] = (R[0x58] & 255) / 255.0f;
+    rgb24(R[0x56], X.mdif); X.mdif[3] = 1;
+    rgb24(R[0x57], X.mspe); X.mspe[3] = 1;
+    rgb24(R[0x54], X.emis);
+    rgb24(R[0x5C], X.alamb); X.alamb[3] = (R[0x5D] & 255) / 255.0f;
+    X.flip = R[0x51] & 1;
+    X.sep = R[0x5E] & 1;
+    X.spow = f24(R[0x5B]);
+    X.any = 0;
     for (int l = 0; l < 4; l++) {
-        if (!(R[0x18 + l] & 1)) continue;
+        LightC *c = &X.l[l];
+        c->on = R[0x18 + l] & 1;
+        if (!c->on) continue;
+        X.any = 1;
         uint32_t lt = R[0x5F + l];
-        int comp = lt & 3, type = (lt >> 8) & 3;
-        float lp[3] = {f24(R[0x63 + 3 * l]), f24(R[0x64 + 3 * l]), f24(R[0x65 + 3 * l])};
+        c->comp = lt & 3; c->type = (lt >> 8) & 3;
+        c->pos[0] = f24(R[0x63 + 3 * l]); c->pos[1] = f24(R[0x64 + 3 * l]); c->pos[2] = f24(R[0x65 + 3 * l]);
+        memcpy(c->L, c->pos, sizeof c->L); norm3(c->L);
+        c->k[0] = f24(R[0x7B + 3 * l]); c->k[1] = f24(R[0x7C + 3 * l]); c->k[2] = f24(R[0x7D + 3 * l]);
+        c->sd[0] = f24(R[0x6F + 3 * l]); c->sd[1] = f24(R[0x70 + 3 * l]); c->sd[2] = f24(R[0x71 + 3 * l]);
+        norm3(c->sd);
+        c->cut = f24(R[0x8B + l]); c->sexp = f24(R[0x87 + l]);
+        rgb24(R[0x8F + 3 * l], c->la); rgb24(R[0x90 + 3 * l], c->ld); rgb24(R[0x91 + 3 * l], c->ls);
+    }
+}
+
+static float pow_spec(float b, float e) { return e == 1.0f ? b : powf(b, e); }
+
+static void light_vertex(const DVert *d, const float *wpos, float *nrm, float *c0, float *c1) {
+    const float *mamb = X.mamb, *mdif = X.mdif, *mspe = X.mspe;
+    if (d->has_col) {
+        if (X.cmat & 1) mamb = d->col;
+        if (X.cmat & 2) mdif = d->col;
+        if (X.cmat & 4) mspe = d->col;
+    }
+    for (int i = 0; i < 3; i++) { c0[i] = X.emis[i] + X.alamb[i] * mamb[i]; c1[i] = 0; }
+    c0[3] = mamb[3] * X.alamb[3];
+    c1[3] = 1;
+    if (X.flip) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
+    for (int l = 0; l < 4; l++) {
+        const LightC *c = &X.l[l];
+        if (!c->on) continue;
         float L[3], att = 1;
-        if (type == 0) { memcpy(L, lp, sizeof L); norm3(L); }
+        if (c->type == 0) memcpy(L, c->L, sizeof L);
         else {
-            for (int i = 0; i < 3; i++) L[i] = lp[i] - wpos[i];
+            for (int i = 0; i < 3; i++) L[i] = c->pos[i] - wpos[i];
             float dist = sqrtf(dot3(L, L));
-            norm3(L);
-            float k0 = f24(R[0x7B + 3 * l]), k1 = f24(R[0x7C + 3 * l]), k2 = f24(R[0x7D + 3 * l]);
-            float den = k0 + k1 * dist + k2 * dist * dist;
+            if (dist > 1e-6f) { float r = 1.0f / dist; L[0] *= r; L[1] *= r; L[2] *= r; }
+            float den = c->k[0] + c->k[1] * dist + c->k[2] * dist * dist;
             att = den > 1e-6f ? 1.0f / den : 1.0f;
             if (att > 1) att = 1;
-            if (type == 2) {
-                float sd[3] = {f24(R[0x6F + 3 * l]), f24(R[0x70 + 3 * l]), f24(R[0x71 + 3 * l])};
-                norm3(sd);
-                float cs = -dot3(L, sd), cut = f24(R[0x8B + l]);
-                att = cs >= cut ? att * powf(cs > 0 ? cs : 0, f24(R[0x87 + l])) : 0;
+            if (c->type == 2) {
+                float cs = -dot3(L, c->sd);
+                att = cs >= c->cut ? att * powf(cs > 0 ? cs : 0, c->sexp) : 0;
             }
         }
-        float la[3], ld[3], ls[3];
-        rgb24(R[0x8F + 3 * l], la); rgb24(R[0x90 + 3 * l], ld); rgb24(R[0x91 + 3 * l], ls);
         float ndl = dot3(nrm, L);
         if (ndl < 0) ndl = 0;
-        if (comp == 2) ndl = ndl > 0 ? powf(ndl, spow) : 0;
-        for (int i = 0; i < 3; i++) c0[i] += att * (la[i] * mamb[i] + ld[i] * mdif[i] * ndl);
-        if (comp == 1 && ndl > 0) {
+        if (c->comp == 2) ndl = ndl > 0 ? pow_spec(ndl, X.spow) : 0;
+        for (int i = 0; i < 3; i++) c0[i] += att * (c->la[i] * mamb[i] + c->ld[i] * mdif[i] * ndl);
+        if (c->comp == 1 && ndl > 0) {
             float H[3] = {L[0], L[1], L[2] + 1};
             norm3(H);
-            float s = dot3(nrm, H);
-            s = s > 0 ? powf(s, spow) : 0;
-            for (int i = 0; i < 3; i++) c1[i] += att * ls[i] * mspe[i] * s;
+            float sp = dot3(nrm, H);
+            sp = sp > 0 ? pow_spec(sp, X.spow) : 0;
+            for (int i = 0; i < 3; i++) c1[i] += att * c->ls[i] * mspe[i] * sp;
         }
     }
-    if (!(R[0x5E] & 1)) { for (int i = 0; i < 3; i++) { c0[i] += c1[i]; c1[i] = 0; } }
+    if (!X.sep) { for (int i = 0; i < 3; i++) { c0[i] += c1[i]; c1[i] = 0; } }
 }
 
 /* ------------------------------------------------------------- textures */
@@ -430,6 +474,19 @@ static int fb_stride(void) { int s = (int)(R[0x9D] & 0x7FF); return s ? s : 512;
 
 /* scale and translate clip space so the PSP viewport lands where it should
    inside a render target of fb_stride x GPU_RT_H PSP pixels */
+static void xf_setup(void) {
+    float W = (float)fb_stride(), H = (float)GPU_RT_H;
+    float sx = f24(R[0x42]), sy = f24(R[0x43]), sz = f24(R[0x44]);
+    float cx = f24(R[0x45]), cy = f24(R[0x46]), cz = f24(R[0x47]);
+    float ox = (float)(R[0x4C] & 0xFFFF) / 16.0f, oy = (float)(R[0x4D] & 0xFFFF) / 16.0f;
+    X.ax = 2.0f * (cx - ox) / W - 1.0f; X.bx = 2.0f * sx / W;
+    X.ay = 2.0f * (cy - oy) / H - 1.0f; X.by = 2.0f * sy / H;
+    X.az = cz / 65535.0f; X.bz = sz / 65535.0f;
+    X.uvs[0] = f24(R[0x48]); X.uvs[1] = f24(R[0x49]); X.uvs[2] = f24(R[0x4A]); X.uvs[3] = f24(R[0x4B]);
+    X.fog[0] = f24(R[0xCD]); X.fog[1] = f24(R[0xCE]);
+    if (R[0x17] & 1) light_setup();
+}
+
 static void to_target(float *clip, int through, const float *spos) {
     float W = (float)fb_stride(), H = (float)GPU_RT_H;
     if (through) {
@@ -487,13 +544,16 @@ static void transform(const VFmt *f, const DVert *d, GpuVertex *o, int tw, int t
         float v4[3] = {vp[0], vp[1], vp[2]};
         m44_point(g_proj, v4, clip);
         if (R[0x17] & 1) light_vertex(d, wp, wn, c0, c1);
-        if ((R[0x1F] & 1)) o->fog = (vp[2] + f24(R[0xCD])) * f24(R[0xCE]);
-        to_target(clip, 0, 0);
-        o->x = clip[0]; o->y = clip[1]; o->z = clip[2]; o->w = clip[3];
+        if ((R[0x1F] & 1)) o->fog = (vp[2] + X.fog[0]) * X.fog[1];
+        float w = clip[3];
+        o->x = X.ax * w + X.bx * clip[0];
+        o->y = X.ay * w + X.by * clip[1];
+        o->z = X.az * w + X.bz * clip[2];
+        o->w = w;
         int tmap = R[0xC0] & 3;
         if (tmap == 0) {
-            o->u = uv[0] * f24(R[0x48]) + f24(R[0x4A]);
-            o->v = uv[1] * f24(R[0x49]) + f24(R[0x4B]);
+            o->u = uv[0] * X.uvs[0] + X.uvs[2];
+            o->v = uv[1] * X.uvs[1] + X.uvs[3];
         } else if (tmap == 1) {
             int src = (R[0xC0] >> 8) & 3;
             float s[3], t[3];
@@ -611,6 +671,7 @@ static void bind_texture(GpuDraw *dr, int *tw, int *th) {
     }
     uint64_t key = texture_key(w, h);
     dr->tex_key = key;
+    dr->tex_addr = a;
     if (dr->tex_mode != GPU_TEX_RT) dr->tex_mode = GPU_TEX_IMAGE;
     if (!gpu_tex_has(key)) {
         decode_texture(w, h);
@@ -646,6 +707,7 @@ static void prim(uint32_t arg) {
     int tw, th;
     bind_texture(&dr, &tw, &th);
     int stride = f.size * f.nmorph;
+    if (!f.through) xf_setup();
     for (int v = lo; v <= hi; v++) {
         decode_vertex(&f, g_vaddr + (uint32_t)(v * stride), &g_dv[v - lo]);
         transform(&f, &g_dv[v - lo], &g_tv[v - lo], tw, th);

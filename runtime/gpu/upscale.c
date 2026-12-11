@@ -73,18 +73,72 @@ static void smooth_alpha(uint32_t *p, int w, int h) {
     free(tmp);
 }
 
-uint32_t *upscale_rgba(const uint32_t *src, int w, int h, int factor, int *ow, int *oh) {
+/* fully transparent texels take an opaque neighbour's colour (source
+   resolution, before scaling), so later filtering never pulls in black */
+static void fill_transparent(uint32_t *p, int w, int h) {
+    uint32_t *tmp = malloc((size_t)w * h * 4);
+    if (!tmp) return;
+    memcpy(tmp, p, (size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint32_t *o = &p[y * w + x];
+            if (*o >> 24) continue;
+            for (int k = 0; k < 8; k++) {
+                static const int dx[8] = {-1, 1, 0, 0, -1, 1, -1, 1}, dy[8] = {0, 0, -1, 1, -1, -1, 1, 1};
+                int nx = x + dx[k], ny = y + dy[k];
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                uint32_t n = tmp[ny * w + nx];
+                if (n >> 24) { *o = n & 0x00FFFFFFu; break; }
+            }
+        }
+    free(tmp);
+}
+
+/* box filter by an integer factor: supersampled edges */
+static uint32_t *downsample(const uint32_t *src, int w, int h, int k) {
+    int ow = w / k, oh = h / k;
+    uint32_t *d = malloc((size_t)ow * oh * 4);
+    if (!d) return 0;
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x++) {
+            uint32_t acc[4] = {0, 0, 0, 0};
+            for (int j = 0; j < k; j++) {
+                const uint32_t *row = src + (size_t)(y * k + j) * w + x * k;
+                for (int i = 0; i < k; i++)
+                    for (int c = 0; c < 4; c++) acc[c] += (row[i] >> (8 * c)) & 255;
+            }
+            uint32_t n = (uint32_t)(k * k), v = 0;
+            for (int c = 0; c < 4; c++) v |= ((acc[c] + n / 2) / n) << (8 * c);
+            d[(size_t)y * ow + x] = v;
+        }
+    return d;
+}
+
+/* factor: 2..32 (power of two), the Scale2x work resolution. The result is
+   stored at no more than `keep` times the source; anything above that is
+   box-filtered down, which turns the extra passes into smoother edges. */
+uint32_t *upscale_rgba(const uint32_t *src, int w, int h, int factor, int keep, int *ow, int *oh) {
     if (factor < 2) return 0;
-    uint32_t *a = malloc((size_t)w * h * 16), *b = 0;
-    if (!a) return 0;
-    scale2x(src, w, h, a);
-    *ow = w * 2; *oh = h * 2;
-    if (factor >= 4) {
-        b = malloc((size_t)w * h * 64);
-        if (b) { scale2x(a, w * 2, h * 2, b); free(a); a = b; *ow = w * 4; *oh = h * 4; }
-    }
+    while (factor > 2 && (int64_t)w * h * factor * factor * 4 > (64 << 20)) factor >>= 1;   /* work size cap */
     int has_alpha = 0;
     for (int i = 0; i < w * h && !has_alpha; i++) if ((src[i] >> 24) != 255) has_alpha = 1;
-    if (has_alpha) smooth_alpha(a, *ow, *oh);
+    uint32_t *a = malloc((size_t)w * h * 4);
+    if (!a) return 0;
+    memcpy(a, src, (size_t)w * h * 4);
+    if (has_alpha) fill_transparent(a, w, h);
+    int cw = w, ch = h;
+    for (int f = 1; f < factor; f *= 2) {
+        uint32_t *b = malloc((size_t)cw * ch * 16);
+        if (!b) break;
+        scale2x(a, cw, ch, b);
+        free(a); a = b; cw *= 2; ch *= 2;
+    }
+    int cur = cw / w;
+    if (keep < 2) keep = 2;
+    if (cur > keep) {
+        uint32_t *d = downsample(a, cw, ch, cur / keep);
+        if (d) { free(a); a = d; cw = w * keep; ch = h * keep; }
+    } else if (has_alpha) smooth_alpha(a, cw, ch);       /* not supersampled: soften the alpha steps */
+    *ow = cw; *oh = ch;
     return a;
 }

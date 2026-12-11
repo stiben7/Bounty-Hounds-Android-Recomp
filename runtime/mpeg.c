@@ -314,6 +314,7 @@ static void convert(const AVFrame *f, uint32_t dst, int stride) {
         }
     }
     gpu_memory_written(dst, (uint32_t)(h * stride * bpp));
+    g_gpu_video_frame = gpu_frame();
 }
 
 int mpeg_avc_decode(int width, uint32_t buf_ptr, uint32_t init) {

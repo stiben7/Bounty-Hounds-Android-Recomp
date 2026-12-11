@@ -25,10 +25,12 @@ JNIEXPORT void JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeSet(JN
     (void)env; (void)cls;
     switch (id) {
     case 0: if (v >= 1 && v <= 4) g_gpu_settings.render_scale = v; break;
-    case 1: g_gpu_settings.tex_scale = v >= 4 ? 4 : v >= 2 ? 2 : 1; break;
+    case 1: g_gpu_settings.tex_scale = v >= 32 ? 32 : v >= 16 ? 16 : v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 1; break;
     case 2: g_gpu_settings.linear_filter = v != 0; break;
     case 4: g_gpu_settings.post_fx = v != 0; break;
     case 3: g_audio_volume = v < 0 ? 0 : v > 1 ? 1 : v; break;
+    case 5: g_gpu_settings.tex_dump = v != 0; break;
+    case 6: g_gpu_settings.tex_hd = v != 0; break;
     }
 }
 JNIEXPORT jlong JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeFrames(JNIEnv *env, jclass cls) {
@@ -237,6 +239,14 @@ void android_main(struct android_app *app) {
     }
     snprintf(g_dir, sizeof g_dir, "%s", app->activity->externalDataPath ? app->activity->externalDataPath : "/sdcard/bhrecomp");
     mkdir(g_dir, 0755);
+    snprintf(g_gpu_tex_dir, sizeof g_gpu_tex_dir, "%s/textures", g_dir);
+    /* group-writable so `adb push` (ext_data_rw) can add texture packs */
+    mkdir(g_gpu_tex_dir, 0775); chmod(g_gpu_tex_dir, 0775);
+    {
+        char sub[600];
+        snprintf(sub, sizeof sub, "%s/dump", g_gpu_tex_dir); mkdir(sub, 0775); chmod(sub, 0775);
+        snprintf(sub, sizeof sub, "%s/replace", g_gpu_tex_dir); mkdir(sub, 0775); chmod(sub, 0775);
+    }
     __android_log_print(ANDROID_LOG_INFO, "bhrecomp", "data folder: %s", g_dir);
     app->onAppCmd = on_cmd;
     app->onInputEvent = on_input;

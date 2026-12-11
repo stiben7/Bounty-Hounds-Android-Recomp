@@ -36,6 +36,7 @@ void main() {
             t = texelFetch(u_clut, ivec2(int(idx), 0), 0);
         } else {
             t = texture(u_tex, v_uv * pc.uvscale);
+            if ((f & 0x4000u) != 0u) t.rgb *= t.a;                              // upscaled, no alpha blend
         }
         bool ta = (f & 0x10u) != 0u;
         if (!ta) t.a = 1.0;
@@ -52,6 +53,7 @@ void main() {
     if ((f & 0x40u) != 0u) c.rgb = mix(pc.fogcolor.rgb, c.rgb, clamp(v_fog, 0.0, 1.0));
     if ((f & 0x80u) != 0u) {
         uint a = uint(c.a * 255.0 + 0.5) & uint(pc.amask), r = uint(pc.aref) & uint(pc.amask);
+        if ((f & 0x8000u) != 0u) r = max(r, 128u);                             // upscaled soft edges: test at the middle
         uint fn = (f >> 8) & 7u;
         bool pass = fn == 1u || (fn == 2u && a == r) || (fn == 3u && a != r) || (fn == 4u && a < r) ||
                     (fn == 5u && a <= r) || (fn == 6u && a > r) || (fn == 7u && a >= r);

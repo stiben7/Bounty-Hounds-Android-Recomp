@@ -31,6 +31,8 @@ enum { GPU_TEX_NONE, GPU_TEX_IMAGE, GPU_TEX_RT };
 #define GF_CLEAR      0x0800
 #define GF_DEPAL      0x1000    /* texture is a render target read through the CLUT */
 #define GF_DEPTHSRC   0x2000    /* ... its depth buffer, not its colors */
+#define GF_PREMUL     0x4000    /* backend: upscaled texture drawn without alpha blending: rgb *= a */
+#define GF_AMID       0x8000    /* backend: upscaled texture under alpha test: threshold at least 50% */
 
 typedef struct {
     /* render target */
@@ -45,6 +47,7 @@ typedef struct {
     /* texture */
     int tex_mode;
     uint64_t tex_key;
+    uint32_t tex_addr;                          /* PSP address of the texture data */
     int tex_w, tex_h;                           /* PSP texture size */
     const uint32_t *tex_rgba;                   /* set when the backend lacks tex_key */
     uint32_t tex_rt_addr;                       /* for GPU_TEX_RT */
@@ -66,8 +69,11 @@ typedef struct {
     int linear_filter;          /* force bilinear on nearest-filtered textures */
     int vsync;
     int post_fx;                /* game glow / depth-blur passes on */
-    int tex_scale;              /* UI/texture upscaling: 1 off, 2 or 4 (Scale2x) */
+    int tex_scale;              /* UI/texture upscaling: 1 off, 2..32 (Scale2x) */
+    int tex_dump;               /* save each new texture to <tex dir>/dump/<hash>.png */
+    int tex_hd;                 /* use <tex dir>/replace/<hash>.bht when present */
 } GpuSettings;
+extern char g_gpu_tex_dir[512];  /* texture pack folder ("" = none) */
 
 extern GpuSettings g_gpu_settings;
 extern uint32_t g_gpu_debug_rt;     /* debug: present this render target instead of the frame */
@@ -80,6 +86,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count);
 void gpu_display(uint32_t addr, uint32_t stride, uint32_t format);   /* flip: present a frame */
 void gpu_memory_written(uint32_t addr, uint32_t size);                /* CPU/transfer wrote VRAM */
 uint64_t gpu_frame(void);
+extern volatile uint64_t g_gpu_video_frame;   /* last frame a movie frame was decoded (texture packs skip video) */
 
 /* ge.c */
 void ge_command(uint32_t pc, uint32_t cmd, uint32_t base, uint32_t offset);

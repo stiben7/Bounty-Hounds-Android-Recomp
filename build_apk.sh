@@ -45,7 +45,7 @@ echo "$srcs" | xargs -P "$(nproc)" -I{} sh -c '
     "'"$CC"'" '"$FLAGS"' -c "$src" -o "$obj" || { echo "FAILED $src"; exit 255; }
   fi'
 "$CC" --target=$TARGET -shared -o "$OUT/lib/arm64-v8a/libbhrecomp.so" "$OUT"/obj/*.o \
-  -u ANativeActivity_onCreate -landroid -llog -lvulkan -laaudio ../third_party/ffmpeg/libavcodec/libavcodec.a ../third_party/ffmpeg/libavutil/libavutil.a -lm -ldl -Wl,--exclude-libs,ALL -Wl,--no-undefined -Wl,-z,max-page-size=16384
+  -u ANativeActivity_onCreate -landroid -llog -lvulkan -laaudio -lz ../third_party/ffmpeg/libavcodec/libavcodec.a ../third_party/ffmpeg/libavutil/libavutil.a -lm -ldl -Wl,--exclude-libs,ALL -Wl,--no-undefined -Wl,-z,max-page-size=16384
 
 # Java layer (settings overlay) -> classes.dex
 rm -rf "$OUT/classes" && mkdir -p "$OUT/classes"
