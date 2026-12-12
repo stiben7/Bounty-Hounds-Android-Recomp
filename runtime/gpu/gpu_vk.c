@@ -43,7 +43,7 @@
 #define MAX_RT 32
 #define MAX_PIPE 512
 
-typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; uint64_t key; uint64_t last; int used, scaled; } Tex;
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; uint64_t key; uint64_t last; int used, scaled, premul_ok; } Tex;
 typedef struct {
     int used;
     uint32_t addr, stride, format;
@@ -595,10 +595,25 @@ static uint64_t raw_key(uint64_t key) { return key ^ 0x9E3779B97F4A7C15ull; }   
    it draws at its original size until the upscaled copy is ready. */
 #define UP_JOBS 96
 #define UP_THREADS 3
-typedef struct { uint64_t key, hash; int state, kind, w, h, f, keep, ow, oh; uint32_t *src, *out; } UpJob;   /* state: 0 free 1 queued 2 running 3 done; kind below */
+typedef struct { uint64_t key, hash; int state, kind, w, h, f, keep, ow, oh, premul_ok; uint32_t *src, *out; } UpJob;   /* state: 0 free 1 queued 2 running 3 done; kind below */
 enum { JOB_UPSCALE, JOB_HD_LOAD, JOB_DUMP };
 static uint32_t *hd_load(uint64_t hash, int *w, int *h);
 static void tex_dump_png(uint64_t hash, const uint32_t *rgba, int w, int h);
+/* textures/ui.txt lists the content hashes of textures drawn as 2D UI, so the
+   pack builder can treat interface art differently from world textures */
+static void ui_mark(uint64_t hash) {
+    static uint64_t seen[8192];
+    uint32_t i = (uint32_t)(hash ^ (hash >> 29)) & 8191;
+    for (int k = 0; k < 8192; k++, i = (i + 1) & 8191) {
+        if (seen[i] == hash) return;
+        if (!seen[i]) break;
+    }
+    seen[i] = hash;
+    char p[600];
+    snprintf(p, sizeof p, "%s/ui.txt", g_gpu_tex_dir);
+    FILE *f = fopen(p, "a");
+    if (f) { fprintf(f, "%016llx\n", (unsigned long long)hash); fclose(f); chmod(p, 0664); }   /* readable over adb */
+}
 static UpJob g_up[UP_JOBS];
 static pthread_mutex_t g_up_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_up_cv = PTHREAD_COND_INITIALIZER;
@@ -637,7 +652,7 @@ static void *up_worker(void *arg) {
         pthread_mutex_unlock(&g_up_lock);
         int ow = 0, oh = 0;
         uint32_t *out = 0;
-        if (j->kind == JOB_UPSCALE) out = upscale_rgba(j->src, j->w, j->h, j->f, j->keep, &ow, &oh);
+        if (j->kind == JOB_UPSCALE) out = upscale_rgba(j->src, j->w, j->h, j->f, j->keep, !j->premul_ok, &ow, &oh);
         else if (j->kind == JOB_HD_LOAD) out = hd_load(j->hash, &ow, &oh);
         else tex_dump_png(j->hash, j->src, j->w, j->h);
         pthread_mutex_lock(&g_up_lock);
@@ -656,7 +671,27 @@ static int up_pending(uint64_t key) {
     return r;
 }
 
-static void up_submit_kind(int kind, uint64_t key, uint64_t hash, const uint32_t *rgba, int w, int h, int f, int keep) {
+/* Some textures keep other data in alpha (many character skins: a glow mask,
+   near zero almost everywhere) and are drawn with alpha ignored, so the colour of
+   their "transparent" texels is the real art. Those are upscaled as they are and
+   drawn without rgb *= a; real cutouts (mostly opaque, or transparent areas of
+   one flat colour) keep the hole filling. Matches alpha_is_data() in hd_pack.py. */
+static int premul_ok(const uint32_t *rgba, int w, int h) {
+    if (!rgba) return 1;
+    int n = w * h, m = 0;
+    double s[3] = {0}, q[3] = {0};
+    for (int i = 0; i < n; i++) {
+        uint32_t c = rgba[i];
+        if ((c >> 24) >= 128) continue;
+        m++;
+        for (int k = 0; k < 3; k++) { double v = (double)((c >> (8 * k)) & 0xFF); s[k] += v; q[k] += v * v; }
+    }
+    if (m * 2 < n) return 1;                     /* mostly opaque: a cutout */
+    double sd = 0;
+    for (int k = 0; k < 3; k++) { double mu = s[k] / m, var = q[k] / m - mu * mu; sd += sqrt(var > 0 ? var : 0); }
+    return sd / 3 <= 12.0;                       /* flat filler colour: a cutout */
+}
+static void up_submit_kind(int kind, uint64_t key, uint64_t hash, const uint32_t *rgba, int w, int h, int f, int keep, int pm) {
     if (!g_up_started) {
         g_up_started = 1;
         for (int i = 0; i < UP_THREADS; i++) { pthread_t th; pthread_create(&th, 0, up_worker, 0); pthread_detach(th); }
@@ -670,7 +705,7 @@ static void up_submit_kind(int kind, uint64_t key, uint64_t hash, const uint32_t
     pthread_mutex_lock(&g_up_lock);
     UpJob *j = 0;
     for (int i = 0; i < UP_JOBS && !j; i++) if (!g_up[i].state) j = &g_up[i];
-    if (j) { *j = (UpJob){key, hash, 1, kind, w, h, f, keep, 0, 0, copy, 0}; g_st_sub[kind]++; pthread_cond_signal(&g_up_cv); }
+    if (j) { *j = (UpJob){key, hash, 1, kind, w, h, f, keep, 0, 0, pm, copy, 0}; g_st_sub[kind]++; pthread_cond_signal(&g_up_cv); }
     pthread_mutex_unlock(&g_up_lock);
     if (!j) free(copy);                   /* queue full: try again on a later draw */
 }
@@ -698,6 +733,7 @@ static void up_collect(void) {
             t = create_tex(j->key, j->ow, j->oh, j->out);
             if (!t) continue;              /* staging full: next frame */
             t->scaled = 1;
+            t->premul_ok = j->premul_ok;
         }
         if (j->out) g_up_ram -= (int64_t)j->ow * j->oh * 4;
         g_st_done++;
@@ -819,6 +855,7 @@ static void tex_dump_png(uint64_t hash, const uint32_t *rgba, int w, int h) {
                 png_chunk(f, "IEND", 0, 0);
                 fclose(f);
                 rename(tmp, path);
+                chmod(path, 0664);             /* readable over adb for the pack builder */
             }
         }
     }
@@ -912,7 +949,7 @@ static Tex *create_tex(uint64_t key, int w, int h, const uint32_t *rgba) {
                VK_IMAGE_ASPECT_COLOR_BIT, &t->img, &t->mem, &t->view);
     V.tex_bytes += (int64_t)w * h * 4;
     g_st_create++;
-    t->used = 1; t->scaled = 0; t->key = key; t->w = w; t->h = h; t->last = V.frame_no;
+    t->used = 1; t->scaled = 0; t->premul_ok = 1; t->key = key; t->w = w; t->h = h; t->last = V.frame_no;
     upload_rgba(t, w, h, rgba, 1);
     return t;
 }
@@ -1137,7 +1174,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     VkImageView view = V.white.view;
     RT *src_rt = 0;
     VkImageView clut_view = 0;
-    int depal = (d->flags & GF_DEPAL) != 0, depth_src = (d->flags & GF_DEPTHSRC) != 0, scaled = 0;
+    int depal = (d->flags & GF_DEPAL) != 0, depth_src = (d->flags & GF_DEPTHSRC) != 0, scaled = 0, pm_ok = 1;
     /* post effects off: skip passes that read a render target back into the frame */
     if (!g_gpu_settings.post_fx && (d->flags & GF_TEX) && d->tex_mode == GPU_TEX_RT && (depal || find_rt(d->tex_rt_addr))) return;
     if (d->flags & GF_TEX) {
@@ -1180,12 +1217,13 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
             int video = g_gpu_video_frame && V.frame_no - g_gpu_video_frame < 30;   /* movie playing: its frames are not pack material */
             if (!t && d->tex_rgba && g_gpu_tex_dir[0] && !video && (hd_was || g_gpu_settings.tex_dump)) {
                 uint64_t ch = content_hash(d->tex_rgba, d->tex_w, d->tex_h);
+                if (d->ui) ui_mark(ch);
                 int have_hd = hd_was && hd_has(ch);
                 if (g_gpu_settings.tex_dump && !have_hd && !dumped_mark(ch))
-                    up_submit_kind(JOB_DUMP, 0, ch, d->tex_rgba, d->tex_w, d->tex_h, 1, 1);
+                    up_submit_kind(JOB_DUMP, 0, ch, d->tex_rgba, d->tex_w, d->tex_h, 1, 1, 1);
                 if (have_hd) {
                     /* HD replacement: load in the background, draw the original meanwhile */
-                    if (!up_pending(hk)) up_submit_kind(JOB_HD_LOAD, hk, ch, 0, 0, 0, 1, 1);
+                    if (!up_pending(hk)) up_submit_kind(JOB_HD_LOAD, hk, ch, 0, 0, 0, 1, 1, premul_ok(d->tex_rgba, d->tex_w, d->tex_h));
                     uint64_t rk = raw_key(d->tex_key);
                     t = find_tex(rk);
                     if (!t) t = create_tex(rk, d->tex_w, d->tex_h, d->tex_rgba);
@@ -1199,7 +1237,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
                 int upscale = f > 1 && d->tex_w * d->tex_h <= 512 * 512;
                 if (upscale) {
                     /* upscale in the background; draw the original until it is ready */
-                    if (d->tex_rgba && !up_pending(key)) up_submit_kind(JOB_UPSCALE, key, 0, d->tex_rgba, d->tex_w, d->tex_h, f, keep);
+                    if (d->tex_rgba && !up_pending(key)) up_submit_kind(JOB_UPSCALE, key, 0, d->tex_rgba, d->tex_w, d->tex_h, f, keep, premul_ok(d->tex_rgba, d->tex_w, d->tex_h));
                     uint64_t rk = raw_key(d->tex_key);
                     t = find_tex(rk);
                     if (!t && d->tex_rgba) t = create_tex(rk, d->tex_w, d->tex_h, d->tex_rgba);
@@ -1207,7 +1245,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
             }
             if (t) {
                 t->last = V.frame_no; view = t->view;
-                if (t->scaled) { sidx |= 3; scaled = 1; }                     /* smooth the upscaled art */
+                if (t->scaled) { sidx |= 3; scaled = 1; pm_ok = t->premul_ok; }                     /* smooth the upscaled art */
             }
         }
     }
@@ -1262,7 +1300,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
         int atest = (d->flags & GF_ATEST) != 0, afn = (d->flags >> 8) & 7;
         int s = d->blend_src, alpha_blend = d->blend && (d->flags & GF_TEXALPHA) && (s == 2 || s == 3 || s == 6 || s == 7);
         if (atest && (afn == 6 || afn == 7)) pc.flags |= GF_AMID;
-        if ((d->flags & GF_TEXALPHA) && !alpha_blend && !(atest && !d->blend)) pc.flags |= GF_PREMUL;   /* alpha ignored: keep colours as drawn */
+        if (pm_ok && (d->flags & GF_TEXALPHA) && !alpha_blend && !(atest && !d->blend)) pc.flags |= GF_PREMUL;   /* alpha ignored: keep colours as drawn */
     }
     pc.depal = d->depal | (src_rt ? (src_rt->format & 3) << 24 : 0);
     memcpy(pc.texenv, d->texenv, 16); memcpy(pc.fog, d->fogcolor, 16);

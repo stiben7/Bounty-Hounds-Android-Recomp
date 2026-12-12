@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
 
 #include "../runtime/gpu/gpu_vk.h"
 #include "../runtime/audio.h"
@@ -245,6 +246,19 @@ void android_main(struct android_app *app) {
     {
         char sub[600];
         snprintf(sub, sizeof sub, "%s/dump", g_gpu_tex_dir); mkdir(sub, 0775); chmod(sub, 0775);
+        {   /* older dumps were written owner/group only: make them readable over adb */
+            DIR *dd = opendir(sub);
+            struct dirent *de;
+            char fp[1200];
+            while (dd && (de = readdir(dd))) {
+                if (de->d_name[0] == '.') continue;
+                snprintf(fp, sizeof fp, "%s/%s", sub, de->d_name);
+                chmod(fp, 0664);
+            }
+            if (dd) closedir(dd);
+            snprintf(fp, sizeof fp, "%s/ui.txt", g_gpu_tex_dir);
+            chmod(fp, 0664);
+        }
         snprintf(sub, sizeof sub, "%s/replace", g_gpu_tex_dir); mkdir(sub, 0775); chmod(sub, 0775);
     }
     __android_log_print(ANDROID_LOG_INFO, "bhrecomp", "data folder: %s", g_dir);

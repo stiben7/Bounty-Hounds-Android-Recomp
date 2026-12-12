@@ -117,11 +117,13 @@ static uint32_t *downsample(const uint32_t *src, int w, int h, int k) {
 /* factor: 2..32 (power of two), the Scale2x work resolution. The result is
    stored at no more than `keep` times the source; anything above that is
    box-filtered down, which turns the extra passes into smoother edges. */
-uint32_t *upscale_rgba(const uint32_t *src, int w, int h, int factor, int keep, int *ow, int *oh) {
+uint32_t *upscale_rgba(const uint32_t *src, int w, int h, int factor, int keep, int alpha_data, int *ow, int *oh) {
     if (factor < 2) return 0;
     while (factor > 2 && (int64_t)w * h * factor * factor * 4 > (64 << 20)) factor >>= 1;   /* work size cap */
     int has_alpha = 0;
-    for (int i = 0; i < w * h && !has_alpha; i++) if ((src[i] >> 24) != 255) has_alpha = 1;
+    /* alpha_data: alpha holds something else (it is ignored when drawn), so the
+       colours of "transparent" texels are real detail: scale them as they are */
+    for (int i = 0; i < w * h && !has_alpha && !alpha_data; i++) if ((src[i] >> 24) != 255) has_alpha = 1;
     uint32_t *a = malloc((size_t)w * h * 4);
     if (!a) return 0;
     memcpy(a, src, (size_t)w * h * 4);

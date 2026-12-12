@@ -24,7 +24,7 @@ import tempfile
 import zlib
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 PKG = "io.github.stiben7.bhrecomp"
 DEVICE_DIR = f"/sdcard/Android/data/{PKG}/files/textures"
@@ -66,6 +66,17 @@ def fill_transparent(rgba):
     return res
 
 
+def alpha_is_data(rgba):
+    """Textures that keep other data in alpha (character skins: a glow mask, near
+    zero almost everywhere) and are drawn with alpha ignored: the colour of their
+    "transparent" texels is the real art, so it is upscaled as it is.
+    Matches premul_ok() in runtime/gpu/gpu_vk.c."""
+    m = rgba[..., 3] < 128
+    if m.sum() * 2 < m.size:
+        return False
+    return float(rgba[..., :3][m].astype(np.float64).std(axis=0).mean()) > 12.0
+
+
 def write_bht(path, img):
     rgba = np.asarray(img.convert("RGBA"), dtype=np.uint8)
     h, w = rgba.shape[:2]
@@ -81,6 +92,11 @@ def main():
     ap.add_argument("--model", default="realesrgan-x4plus-anime")
     ap.add_argument("--esrgan", default=os.path.join(REPO, "..", "third_party", "realesrgan", "realesrgan-ncnn-vulkan.exe"))
     ap.add_argument("--max-side", type=int, default=512, help="skip textures larger than this")
+    ap.add_argument("--ai-sizes", default="512x512,256x256",
+                    help="texture sizes upscaled with plain Real-ESRGAN (the opening movie and credits frames)")
+    ap.add_argument("--ai-mix", type=float, default=0.35,
+                    help="world textures: share of Real-ESRGAN in the blend with sharpened Lanczos (0 = no AI)")
+    ap.add_argument("--rebuild", action="store_true", help="redo textures already in the pack")
     ap.add_argument("--no-pull", action="store_true")
     ap.add_argument("--no-push", action="store_true")
     a = ap.parse_args()
@@ -90,32 +106,62 @@ def main():
     os.makedirs(repl, exist_ok=True)
     if not a.no_pull:
         adb("pull", f"{DEVICE_DIR}/dump/.", dump)
+        try:
+            adb("pull", f"{DEVICE_DIR}/ui.txt", os.path.join(a.work, "ui.txt"))
+        except subprocess.CalledProcessError:
+            print("no ui.txt on the device yet")
+    ui_path = os.path.join(a.work, "ui.txt")
+    ui = set(open(ui_path).read().split()) if os.path.exists(ui_path) else set()
 
     todo = []
     for name in sorted(os.listdir(dump)):
         stem, ext = os.path.splitext(name)
-        if ext.lower() != ".png" or len(stem) != 16 or os.path.exists(os.path.join(repl, stem + ".bht")):
+        if ext.lower() != ".png" or len(stem) != 16 or (not a.rebuild and os.path.exists(os.path.join(repl, stem + ".bht"))):
             continue
         im = Image.open(os.path.join(dump, name))
         if max(im.size) > a.max_side or min(im.size) < 4:
             continue
         todo.append((stem, im.convert("RGBA")))
-    print(f"{len(todo)} new textures to upscale with {a.model}")
+    ai_sizes = {tuple(int(v) for v in s.split("x")) for s in a.ai_sizes.split(",") if s}
+    pure = {stem for stem, im in todo if im.size in ai_sizes or stem in ui}
+    print(f"{len(todo)} textures: {len(pure)} UI/credits with {a.model}, "
+          f"{len(todo) - len(pure)} world textures with {a.ai_mix:.0%} AI + sharpened Lanczos, locked to the original")
     if todo:
-        upscale(a, todo, repl)
+        upscale(a, todo, repl, pure)
     print(f"pack: {repl} ({len([n for n in os.listdir(repl) if n.endswith('.bht')])} textures)")
     if not a.no_push:
         push(repl)
 
 
-def upscale(a, todo, repl):
+def lock_to(img, orig, rounds=4):
+    """Back-projection: nudge the upscale until shrinking it gives back the
+    original pixels, so colours and shapes stay those of the real texture."""
+    x = np.asarray(img, dtype=np.float32)
+    o = np.asarray(orig, dtype=np.float32)
+    for _ in range(rounds):
+        down = np.asarray(Image.fromarray(np.clip(x, 0, 255).astype(np.uint8)).resize(orig.size, Image.BOX), dtype=np.float32)
+        err = np.clip(o - down + 128, 0, 255).astype(np.uint8)
+        x += np.asarray(Image.fromarray(err).resize(img.size, Image.BICUBIC), dtype=np.float32) - 128
+    return Image.fromarray(np.clip(x + 0.5, 0, 255).astype(np.uint8))
+
+
+def guided(ai, orig_rgb, mix):
+    """World textures: mostly sharpened Lanczos (only the texture's own pixels),
+    a little Real-ESRGAN for clean edges, then locked to the original."""
+    lan = orig_rgb.resize(ai.size, Image.LANCZOS).filter(ImageFilter.UnsharpMask(radius=2.5, percent=250, threshold=2))
+    return lock_to(Image.blend(lan, ai, mix), orig_rgb)
+
+
+def upscale(a, todo, repl, pure=()):
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = os.path.join(tmp, "in"), os.path.join(tmp, "out")
         os.makedirs(src)
         os.makedirs(dst)
         alphas = {}
         for stem, im in todo:
-            rgba = fill_transparent(np.asarray(im, dtype=np.uint8))
+            rgba = np.asarray(im, dtype=np.uint8)
+            if not alpha_is_data(rgba):
+                rgba = fill_transparent(rgba)
             Image.fromarray(rgba[..., :3], "RGB").save(os.path.join(src, stem + ".png"))
             if rgba[..., 3].min() < 255:
                 alphas[stem] = Image.fromarray(rgba[..., 3], "L")
@@ -126,6 +172,8 @@ def upscale(a, todo, repl):
                 print("  no output for", stem)
                 continue
             up = Image.open(out).convert("RGB")
+            if stem not in pure:
+                up = guided(up, Image.open(os.path.join(src, stem + ".png")).convert("RGB"), a.ai_mix)
             if stem in alphas:                 # alpha: smooth resample, edges stay soft
                 al = alphas[stem].resize(up.size, Image.LANCZOS)
                 up = Image.merge("RGBA", (*up.split(), al))

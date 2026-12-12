@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "../recomp.h"
 #include "gpu.h"
@@ -30,12 +32,25 @@ static int g_dump_n, g_draws3d, g_auto_dumped;
 static int g_dbg_first, g_dbg_last, g_frame_draws, g_dbg_tick;
 static int g_cull_mode;   /* debug: 0 = normal, 1 = flipped, 2 = off */
 
+void ge_flush(void);
+static int g_ge_sync;   /* debug: <dir>/ge_sync present = vertex work on the GE thread only */
+static uint64_t g_st_xf, g_st_idx;   /* vertices transformed / indices drawn */
+
 void ge_frame_end(const char *dir) {
     char path[600], trig[600];
+    if (g_dbg_tick % 30 == 0) {
+        snprintf(trig, sizeof trig, "%s/ge_sync", dir);
+        g_ge_sync = access(trig, 0) == 0;
+    }
     if (g_dump) { fclose(g_dump); g_dump = 0; fprintf(stderr, "[ge] frame dump written (%d draws)\n", g_dump_n); return; }
     int n3d = g_draws3d;
     g_draws3d = 0;
     g_frame_draws = 0;
+    if ((g_dbg_tick + 1) % 300 == 0) {
+        fprintf(stderr, "[ge] per frame: %llu verts transformed, %llu indices, %d 3d draws\n",
+                (unsigned long long)(g_st_xf / 300), (unsigned long long)(g_st_idx / 300), n3d);
+        g_st_xf = g_st_idx = 0;
+    }
     if (++g_dbg_tick % 30 == 0) {
         char dp[600];
         snprintf(dp, sizeof dp, "%s/debug_draws", dir);
@@ -156,7 +171,7 @@ static void rd_color(uint32_t a, int kind, float out[4]) {
 }
 
 /* one vertex (all morph targets blended) */
-static void decode_vertex(const VFmt *f, uint32_t base, DVert *d) {
+static void decode_vertex(const uint32_t *R, const VFmt *f, uint32_t base, DVert *d) {
     memset(d, 0, sizeof *d);
     d->has_col = f->col >= 4;
     for (int m = 0; m < f->nmorph; m++) {
@@ -229,7 +244,7 @@ typedef struct {
     float sd[3], cut, sexp;         /* spot: normalised direction, cutoff, exponent */
     float la[3], ld[3], ls[3];
 } LightC;
-static struct {
+typedef struct {
     int cmat, flip, sep, any;
     float mamb[4], mdif[4], mspe[4], emis[3], alamb[4], spow;
     LightC l[4];
@@ -238,7 +253,22 @@ static struct {
     float uvs[4], fog[2];
     int need_world;
     float wv[12];                   /* view * world, for draws without lighting */
-} X;
+} XS;
+static XS X;
+
+/* everything the vertex work of one draw reads, so it can run on a worker */
+typedef struct Job {
+    VFmt f;
+    int type, count, lo, hi, tw, th, stride, topo, cull_mode, skip, n;
+    uint32_t vaddr;
+    uint16_t *idx;
+    GpuVertex *out;
+    XS x;
+    uint32_t R[256];
+    float bone[96], world[12], view[12], proj[16], tgen[12];
+    GpuDraw dr;
+    _Atomic int done;
+} Job;
 
 static void light_setup(void) {
     X.cmat = R[0x53];
@@ -270,19 +300,19 @@ static void light_setup(void) {
 
 static float pow_spec(float b, float e) { return e == 1.0f ? b : powf(b, e); }
 
-static void light_vertex(const DVert *d, const float *wpos, float *nrm, float *c0, float *c1) {
-    const float *mamb = X.mamb, *mdif = X.mdif, *mspe = X.mspe;
+static void light_vertex(const XS *Xp, const DVert *d, const float *wpos, float *nrm, float *c0, float *c1) {
+    const float *mamb = Xp->mamb, *mdif = Xp->mdif, *mspe = Xp->mspe;
     if (d->has_col) {
-        if (X.cmat & 1) mamb = d->col;
-        if (X.cmat & 2) mdif = d->col;
-        if (X.cmat & 4) mspe = d->col;
+        if (Xp->cmat & 1) mamb = d->col;
+        if (Xp->cmat & 2) mdif = d->col;
+        if (Xp->cmat & 4) mspe = d->col;
     }
-    for (int i = 0; i < 3; i++) { c0[i] = X.emis[i] + X.alamb[i] * mamb[i]; c1[i] = 0; }
-    c0[3] = mamb[3] * X.alamb[3];
+    for (int i = 0; i < 3; i++) { c0[i] = Xp->emis[i] + Xp->alamb[i] * mamb[i]; c1[i] = 0; }
+    c0[3] = mamb[3] * Xp->alamb[3];
     c1[3] = 1;
-    if (X.flip) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
+    if (Xp->flip) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
     for (int l = 0; l < 4; l++) {
-        const LightC *c = &X.l[l];
+        const LightC *c = &Xp->l[l];
         if (!c->on) continue;
         float L[3], att = 1;
         if (c->type == 0) memcpy(L, c->L, sizeof L);
@@ -300,17 +330,17 @@ static void light_vertex(const DVert *d, const float *wpos, float *nrm, float *c
         }
         float ndl = dot3(nrm, L);
         if (ndl < 0) ndl = 0;
-        if (c->comp == 2) ndl = ndl > 0 ? pow_spec(ndl, X.spow) : 0;
+        if (c->comp == 2) ndl = ndl > 0 ? pow_spec(ndl, Xp->spow) : 0;
         for (int i = 0; i < 3; i++) c0[i] += att * (c->la[i] * mamb[i] + c->ld[i] * mdif[i] * ndl);
         if (c->comp == 1 && ndl > 0) {
             float H[3] = {L[0], L[1], L[2] + 1};
             norm3(H);
             float sp = dot3(nrm, H);
-            sp = sp > 0 ? pow_spec(sp, X.spow) : 0;
+            sp = sp > 0 ? pow_spec(sp, Xp->spow) : 0;
             for (int i = 0; i < 3; i++) c1[i] += att * c->ls[i] * mspe[i] * sp;
         }
     }
-    if (!X.sep) { for (int i = 0; i < 3; i++) { c0[i] += c1[i]; c1[i] = 0; } }
+    if (!Xp->sep) { for (int i = 0; i < 3; i++) { c0[i] += c1[i]; c1[i] = 0; } }
 }
 
 /* ------------------------------------------------------------- textures */
@@ -472,10 +502,6 @@ static uint64_t texture_key(int w, int h) {
 
 /* ---------------------------------------------------------------- prims */
 
-static GpuVertex g_out[65536 * 3];
-static DVert g_dv[65536];
-static GpuVertex g_tv[65536];
-static uint16_t g_idx[65536];
 
 static int fb_stride(void) { int s = (int)(R[0x9D] & 0x7FF); return s ? s : 512; }
 
@@ -500,8 +526,8 @@ static void xf_setup(void) {
     }
 }
 
-static void to_target(float *clip, int through, const float *spos) {
-    float W = (float)fb_stride(), H = (float)GPU_RT_H;
+static void to_target(const uint32_t *R, float *clip, int through, const float *spos) {
+    float W = (float)((R[0x9D] & 0x7FF) ? (int)(R[0x9D] & 0x7FF) : 512), H = (float)GPU_RT_H;
     if (through) {
         clip[0] = 2.0f * spos[0] / W - 1.0f;
         clip[1] = 2.0f * spos[1] / H - 1.0f;
@@ -518,7 +544,10 @@ static void to_target(float *clip, int through, const float *spos) {
     clip[2] = (cz * w + sz * z) / 65535.0f;
 }
 
-static void transform(const VFmt *f, const DVert *d, GpuVertex *o, int tw, int th) {
+static void transform(const Job *J, const VFmt *f, const DVert *d, GpuVertex *o, int tw, int th) {
+    const uint32_t *R = J->R;
+    const float *g_bone = J->bone, *g_world = J->world, *g_view = J->view, *g_proj = J->proj, *g_tgen = J->tgen;
+    const XS *Xp = &J->x;
     float c0[4], c1[4] = {0, 0, 0, 0};
     memcpy(c0, d->col, sizeof c0);
     if (!d->has_col) {               /* material ambient stands in for vertex color */
@@ -529,7 +558,7 @@ static void transform(const VFmt *f, const DVert *d, GpuVertex *o, int tw, int t
     o->fog = 1.0f;
     if (f->through) {
         float clip[4];
-        to_target(clip, 1, d->pos);
+        to_target(R, clip, 1, d->pos);
         o->x = clip[0]; o->y = clip[1]; o->z = clip[2]; o->w = clip[3];
         o->u = tw ? uv[0] / (float)tw : 0;
         o->v = th ? uv[1] / (float)th : 0;
@@ -550,25 +579,25 @@ static void transform(const VFmt *f, const DVert *d, GpuVertex *o, int tw, int t
             m43_dir(b, n, t); memcpy(n, t, sizeof n);
         }
         float wp[3], wn[3] = {0, 0, 1}, vp[3], clip[4];
-        if (X.need_world) {          /* lighting / environment mapping work in world space */
+        if (Xp->need_world) {          /* lighting / environment mapping work in world space */
             m43_point(g_world, p, wp);
             m43_dir(g_world, n, wn);
             norm3(wn);
             m43_point(g_view, wp, vp);
-        } else m43_point(X.wv, p, vp);
+        } else m43_point(Xp->wv, p, vp);
         float v4[3] = {vp[0], vp[1], vp[2]};
         m44_point(g_proj, v4, clip);
-        if (R[0x17] & 1) light_vertex(d, wp, wn, c0, c1);
-        if ((R[0x1F] & 1)) o->fog = (vp[2] + X.fog[0]) * X.fog[1];
+        if (R[0x17] & 1) light_vertex(Xp, d, wp, wn, c0, c1);
+        if ((R[0x1F] & 1)) o->fog = (vp[2] + Xp->fog[0]) * Xp->fog[1];
         float w = clip[3];
-        o->x = X.ax * w + X.bx * clip[0];
-        o->y = X.ay * w + X.by * clip[1];
-        o->z = X.az * w + X.bz * clip[2];
+        o->x = Xp->ax * w + Xp->bx * clip[0];
+        o->y = Xp->ay * w + Xp->by * clip[1];
+        o->z = Xp->az * w + Xp->bz * clip[2];
         o->w = w;
         int tmap = R[0xC0] & 3;
         if (tmap == 0) {
-            o->u = uv[0] * X.uvs[0] + X.uvs[2];
-            o->v = uv[1] * X.uvs[1] + X.uvs[3];
+            o->u = uv[0] * Xp->uvs[0] + Xp->uvs[2];
+            o->v = uv[1] * Xp->uvs[1] + Xp->uvs[3];
         } else if (tmap == 1) {
             int src = (R[0xC0] >> 8) & 3;
             float s[3], t[3];
@@ -660,6 +689,7 @@ static void bind_texture(GpuDraw *dr, int *tw, int *th) {
     uint32_t a = tex_addr(0);
     int fmt = R[0xC3] & 15;
     if ((a & 0x0F000000u) == 0x04000000u) {
+        ge_flush();                                          /* rt state must be current */
         uint32_t va = (a & 0x001FFFFFu) | 0x04000000u;
         int depth = (a & 0x00600000u) != 0;                  /* depth-buffer mirrors */
         if (fmt <= 3 && !depth) {
@@ -761,67 +791,63 @@ static int pose_smooth(uint64_t fr, int nw, float *save_bone, float *save_world)
     return 1;
 }
 
-static void prim(uint32_t arg) {
-    int count = (int)(arg & 0xFFFF), type = (arg >> 16) & 7;
-    if (count <= 0) return;
-    uint64_t fr = gpu_frame();
-    if (fr != g_frame_seen) g_frame_seen = fr;
-    VFmt f;
-    vfmt_decode(R[0x12], &f);
-    if (!f.pos) return;
-    /* indices */
-    int lo = 0, hi = count - 1;
-    if (f.idx) {
-        lo = 65535; hi = 0;
-        for (int i = 0; i < count; i++) {
-            int v = f.idx == 1 ? MEM_R8(g_iaddr + (uint32_t)i) : MEM_R16(g_iaddr + (uint32_t)(2 * i));
-            g_idx[i] = (uint16_t)v;
-            if (v < lo) lo = v;
-            if (v > hi) hi = v;
-        }
-        g_iaddr += (uint32_t)(count * (f.idx == 1 ? 1 : 2));
-    } else {
-        for (int i = 0; i < count; i++) g_idx[i] = (uint16_t)i;
-    }
-    GpuDraw dr;
-    int topo = type == 0 ? GPU_POINTS : (type <= 2 ? GPU_LINES : GPU_TRIANGLES);
-    fill_state(&dr, topo);
-    int tw, th;
-    bind_texture(&dr, &tw, &th);
-    int stride = f.size * f.nmorph;
-    /* Pose smoothing: the game re-poses some characters only every other frame
-       (animation LOD). On a repeated frame, draw them half a step further along
-       (pose + (pose - previous pose) / 2), so they move at the full frame rate. */
-    float save_bone[96], save_world[12];
-    int smoothed = 0;
-    if (f.wt && !f.through && g_pose_smooth) smoothed = pose_smooth(fr, f.nw, save_bone, save_world);
-    if (!f.through) xf_setup();
+/* ---------------------------------------------------- parallel vertex work
+   prim() snapshots what a draw's vertex work reads into a Job; worker threads
+   decode and transform the vertices, and ge_flush() hands the finished draws to
+   the GPU in order. hle's ge_walk flushes before it returns or calls back into
+   the game, so nothing is pending outside a display list walk. */
+#define JOB_CAP 4096
+#define OUT_CAP (1 << 20)
+#define IDX_CAP (1 << 20)
+#define N_WORKERS 3
+typedef struct { DVert *dv; GpuVertex *tv; } Scratch;
+static Job *g_jobs;
+static GpuVertex *g_out_arena;
+static uint16_t *g_idx_arena;
+static int g_out_used, g_idx_used, g_workers_on;
+static _Atomic uint64_t g_jn, g_jnext;       /* jobs published / claimed (never reset) */
+static uint64_t g_jsub;                       /* jobs submitted */
+static _Atomic int g_idle;
+static pthread_mutex_t g_jmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_jcv = PTHREAD_COND_INITIALIZER;
+static Scratch g_main_scratch;
+
+static void scratch_init(Scratch *s) {
+    s->dv = malloc(sizeof(DVert) * 65536);
+    s->tv = malloc(sizeof(GpuVertex) * 65536);
+}
+
+static void job_exec(Job *J, Scratch *S) {
+    const VFmt *f = &J->f;
+    const uint32_t *R = J->R;
+    int lo = J->lo, hi = J->hi, count = J->count, type = J->type, topo = J->topo;
+    DVert *dv = S->dv;
+    GpuVertex *tv = S->tv, *out = J->out;
+    const uint16_t *idx = J->idx;
     for (int v = lo; v <= hi; v++) {
-        decode_vertex(&f, g_vaddr + (uint32_t)(v * stride), &g_dv[v - lo]);
-        transform(&f, &g_dv[v - lo], &g_tv[v - lo], tw, th);
+        decode_vertex(R, f, J->vaddr + (uint32_t)(v * J->stride), &dv[v - lo]);
+        transform(J, f, &dv[v - lo], &tv[v - lo], J->tw, J->th);
     }
-    if (smoothed) { memcpy(g_bone, save_bone, sizeof save_bone); memcpy(g_world, save_world, sizeof save_world); }
-    if (!f.idx) g_vaddr += (uint32_t)(count * stride);
     int flat = !(R[0x50] & 1);
     int n = 0;
-#define V(i) g_tv[g_idx[i] - lo]
+#define V(i) tv[idx[i] - lo]
     switch (type) {
-    case 0: for (int i = 0; i < count; i++) g_out[n++] = V(i); break;
-    case 1: for (int i = 0; i + 1 < count; i += 2) { g_out[n++] = V(i); g_out[n++] = V(i + 1); } break;
-    case 2: for (int i = 0; i + 1 < count; i++) { g_out[n++] = V(i); g_out[n++] = V(i + 1); } break;
-    case 3: for (int i = 0; i + 2 < count; i += 3) { g_out[n++] = V(i); g_out[n++] = V(i + 1); g_out[n++] = V(i + 2); } break;
+    case 0: for (int i = 0; i < count; i++) out[n++] = V(i); break;
+    case 1: for (int i = 0; i + 1 < count; i += 2) { out[n++] = V(i); out[n++] = V(i + 1); } break;
+    case 2: for (int i = 0; i + 1 < count; i++) { out[n++] = V(i); out[n++] = V(i + 1); } break;
+    case 3: for (int i = 0; i + 2 < count; i += 3) { out[n++] = V(i); out[n++] = V(i + 1); out[n++] = V(i + 2); } break;
     case 4:
         for (int i = 0; i + 2 < count; i++) {
-            if (i & 1) { g_out[n++] = V(i + 1); g_out[n++] = V(i); }
-            else { g_out[n++] = V(i); g_out[n++] = V(i + 1); }
-            g_out[n++] = V(i + 2);
+            if (i & 1) { out[n++] = V(i + 1); out[n++] = V(i); }
+            else { out[n++] = V(i); out[n++] = V(i + 1); }
+            out[n++] = V(i + 2);
         }
         break;
-    case 5: for (int i = 1; i + 1 < count; i++) { g_out[n++] = V(0); g_out[n++] = V(i); g_out[n++] = V(i + 1); } break;
+    case 5: for (int i = 1; i + 1 < count; i++) { out[n++] = V(0); out[n++] = V(i); out[n++] = V(i + 1); } break;
     case 6:                        /* sprites: two corners -> rectangle, attributes from the second */
         for (int i = 0; i + 1 < count; i += 2) {
             GpuVertex a = V(i), b = V(i + 1);
-            if (!f.through) {      /* to screen space, w = 1 */
+            if (!f->through) {      /* to screen space, w = 1 */
                 a.x /= a.w; a.y /= a.w; a.z /= a.w; a.w = 1;
                 b.x /= b.w; b.y /= b.w; b.z /= b.w; b.w = 1;
             }
@@ -830,17 +856,17 @@ static void prim(uint32_t arg) {
             q[1].x = b.x; q[1].y = a.y; q[1].u = b.u; q[1].v = a.v;
             q[2].x = a.x; q[2].y = b.y; q[2].u = a.u; q[2].v = b.v;
             q[3].x = b.x; q[3].y = b.y;
-            g_out[n++] = q[0]; g_out[n++] = q[1]; g_out[n++] = q[2];
-            g_out[n++] = q[1]; g_out[n++] = q[3]; g_out[n++] = q[2];
+            out[n++] = q[0]; out[n++] = q[1]; out[n++] = q[2];
+            out[n++] = q[1]; out[n++] = q[3]; out[n++] = q[2];
         }
         break;
     }
 #undef V
     /* backface culling (GE 0x1D enable, 0x9B direction) */
-    if (topo == GPU_TRIANGLES && type != 6 && !f.through && (R[0x1D] & 1) && g_cull_mode != 2) {
-        int want = (int)(R[0x9B] & 1) ^ g_cull_mode, m = 0;
+    if (topo == GPU_TRIANGLES && type != 6 && !f->through && (R[0x1D] & 1) && J->cull_mode != 2) {
+        int want = (int)(R[0x9B] & 1) ^ J->cull_mode, m = 0;
         for (int i = 0; i + 2 < n; i += 3) {
-            GpuVertex *t = &g_out[i];
+            GpuVertex *t = &out[i];
             int keep = 1;
             if (t[0].w > 0 && t[1].w > 0 && t[2].w > 0) {
                 float ax = t[0].x / t[0].w, ay = t[0].y / t[0].w;
@@ -849,43 +875,42 @@ static void prim(uint32_t arg) {
                 float area = bx * cy - by * cx;
                 keep = want ? area >= 0 : area <= 0;
             }
-            if (keep) { if (m != i) { g_out[m] = t[0]; g_out[m + 1] = t[1]; g_out[m + 2] = t[2]; } m += 3; }
+            if (keep) { if (m != i) { out[m] = t[0]; out[m + 1] = t[1]; out[m + 2] = t[2]; } m += 3; }
         }
         n = m;
-        if (!n) return;
     }
     if (flat && topo == GPU_TRIANGLES && type != 6)
-        for (int i = 0; i + 2 < n; i += 3) { g_out[i].c0 = g_out[i + 1].c0 = g_out[i + 2].c0; g_out[i].c1 = g_out[i + 1].c1 = g_out[i + 2].c1; }
-    if (!f.through) g_draws3d++;
+        for (int i = 0; i + 2 < n; i += 3) { out[i].c0 = out[i + 1].c0 = out[i + 2].c0; out[i].c1 = out[i + 1].c1 = out[i + 2].c1; }
+    J->n = n;
     if (g_dump) {
         g_dump_n++;
         fprintf(g_dump, "draw %d type %d count %d n %d vtype %06x through %d fb %08x/%u fmt %u | flags %03x blend %d %d/%d op %d fix %06x %06x | z %d f%d w%d cmask %x | tex %d %08x f%d %dx%d bufw %d tfunc %06x | lte %d fge %d fog %g %g fc %06x | sc %d,%d-%d,%d | mat amb %06x a%02x dif %06x emi %06x lamb %06x cmat %x\n",
-                g_dump_n, type, count, n, R[0x12], f.through, dr.fb_addr, dr.fb_stride, dr.fb_format, dr.flags, dr.blend, dr.blend_src, dr.blend_dst,
-                dr.blend_op, dr.blend_fixa, dr.blend_fixb, dr.depth_test, dr.depth_func, dr.depth_write, dr.color_mask, dr.tex_mode, tex_addr(0),
-                R[0xC3] & 15, tw, th, tex_bufw(0), R[0xC9], R[0x17] & 1, R[0x1F] & 1, f24(R[0xCD]), f24(R[0xCE]), R[0xCF],
-                dr.scissor[0], dr.scissor[1], dr.scissor[2], dr.scissor[3], R[0x55], R[0x58] & 255, R[0x56], R[0x54], R[0x5C], R[0x53]);
-        if (dr.flags & GF_DEPAL) {
+                g_dump_n, type, count, n, R[0x12], f->through, J->dr.fb_addr, J->dr.fb_stride, J->dr.fb_format, J->dr.flags, J->dr.blend, J->dr.blend_src, J->dr.blend_dst,
+                J->dr.blend_op, J->dr.blend_fixa, J->dr.blend_fixb, J->dr.depth_test, J->dr.depth_func, J->dr.depth_write, J->dr.color_mask, J->dr.tex_mode, tex_addr(0),
+                R[0xC3] & 15, J->tw, J->th, tex_bufw(0), R[0xC9], R[0x17] & 1, R[0x1F] & 1, f24(R[0xCD]), f24(R[0xCE]), R[0xCF],
+                J->dr.scissor[0], J->dr.scissor[1], J->dr.scissor[2], J->dr.scissor[3], R[0x55], R[0x58] & 255, R[0x56], R[0x54], R[0x5C], R[0x53]);
+        if (J->dr.flags & GF_DEPAL) {
             int cf = R[0xC5] & 3, cnt = cf == 3 ? 256 : 512;
-            fprintf(g_dump, "   depal clutmode %06x shift %u mask %02x start %u cf %d pal:", R[0xC5], dr.depal & 31, (dr.depal >> 8) & 255,
-                    (dr.depal >> 16) & 31, cf);
-            for (int i = 0; i < cnt; i++) fprintf(g_dump, "%s%08x", i % 16 ? " " : "\n     ", dr.clut_rgba[i]);
+            fprintf(g_dump, "   depal clutmode %06x shift %u mask %02x start %u cf %d pal:", R[0xC5], J->dr.depal & 31, (J->dr.depal >> 8) & 255,
+                    (J->dr.depal >> 16) & 31, cf);
+            for (int i = 0; i < cnt; i++) fprintf(g_dump, "%s%08x", i % 16 ? " " : "\n     ", J->dr.clut_rgba[i]);
             fprintf(g_dump, "\n");
         }
         for (int i = 0; i < n && i < 3; i++) {
-            const GpuVertex *q = &g_out[i];
-            const DVert *d = &g_dv[g_idx[i] - lo];
+            const GpuVertex *q = &out[i];
+            const DVert *d = &dv[idx[i] - lo];
             fprintf(g_dump, "   v pos %g %g %g -> clip %g %g %g %g uv %g %g c0 %08x c1 %08x fog %g | col %g %g %g %g\n",
                     d->pos[0], d->pos[1], d->pos[2], q->x, q->y, q->z, q->w, q->u, q->v, q->c0, q->c1, q->fog, d->col[0], d->col[1], d->col[2], d->col[3]);
         }
-        if (f.wt && g_dump_n < 120) {
-            fprintf(g_dump, "   skin nw %d bone_i %d world %g %g %g %g %g %g %g %g %g | %g %g %g\n", f.nw, g_bone_i,
+        if (f->wt && g_dump_n < 120) {
+            fprintf(g_dump, "   skin nw %d bone_i %d world %g %g %g %g %g %g %g %g %g | %g %g %g\n", f->nw, g_bone_i,
                     g_world[0], g_world[1], g_world[2], g_world[3], g_world[4], g_world[5], g_world[6], g_world[7], g_world[8], g_world[9], g_world[10], g_world[11]);
-            for (int b = 0; b < f.nw; b++)
+            for (int b = 0; b < f->nw; b++)
                 fprintf(g_dump, "   bone%d %g %g %g | %g %g %g | %g %g %g | %g %g %g\n", b, g_bone[b * 12], g_bone[b * 12 + 1], g_bone[b * 12 + 2],
                         g_bone[b * 12 + 3], g_bone[b * 12 + 4], g_bone[b * 12 + 5], g_bone[b * 12 + 6], g_bone[b * 12 + 7], g_bone[b * 12 + 8],
                         g_bone[b * 12 + 9], g_bone[b * 12 + 10], g_bone[b * 12 + 11]);
             for (int i = 0; i < 3 && i <= hi - lo; i++)
-                fprintf(g_dump, "   w %g %g %g %g\n", g_dv[i].w[0], g_dv[i].w[1], g_dv[i].w[2], g_dv[i].w[3]);
+                fprintf(g_dump, "   w %g %g %g %g\n", dv[i].w[0], dv[i].w[1], dv[i].w[2], dv[i].w[3]);
         }
         if (g_dump_n == 1 || (g_dump_n % 50) == 0)
             fprintf(g_dump, "   world %g %g %g %g | view %g %g %g %g | proj %g %g %g %g %g | vp %g %g %g c %g %g %g off %d %d\n",
@@ -893,13 +918,133 @@ static void prim(uint32_t arg) {
                     g_proj[0], g_proj[5], g_proj[10], g_proj[11], g_proj[14], f24(R[0x42]), f24(R[0x43]), f24(R[0x44]),
                     f24(R[0x45]), f24(R[0x46]), f24(R[0x47]), R[0x4C], R[0x4D]);
     }
+}
+
+static int job_try(Scratch *S) {
+    uint64_t i = atomic_load(&g_jnext);
+    while (i < atomic_load(&g_jn)) {
+        if (atomic_compare_exchange_weak(&g_jnext, &i, i + 1)) {
+            Job *J = &g_jobs[i % JOB_CAP];
+            job_exec(J, S);
+            atomic_store_explicit(&J->done, 1, memory_order_release);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void *job_worker(void *arg) {
+    (void)arg;
+    Scratch S;
+    scratch_init(&S);
+    for (;;) {
+        if (job_try(&S)) continue;
+        int spin = 0;
+        while (spin < 2000 && atomic_load(&g_jnext) >= atomic_load(&g_jn)) { spin++; __asm__ volatile("yield"); }
+        if (spin < 2000) continue;
+        pthread_mutex_lock(&g_jmu);
+        atomic_fetch_add(&g_idle, 1);
+        while (atomic_load(&g_jnext) >= atomic_load(&g_jn)) pthread_cond_wait(&g_jcv, &g_jmu);
+        atomic_fetch_sub(&g_idle, 1);
+        pthread_mutex_unlock(&g_jmu);
+    }
+    return 0;
+}
+
+static void jobs_init(void) {
+    g_jobs = calloc(JOB_CAP, sizeof(Job));
+    g_out_arena = malloc(sizeof(GpuVertex) * OUT_CAP);
+    g_idx_arena = malloc(sizeof(uint16_t) * IDX_CAP);
+    scratch_init(&g_main_scratch);
+    const char *e = getenv("BH_GE_THREADS");
+    int nw = e ? atoi(e) : N_WORKERS;
+    for (int i = 0; i < nw; i++) {
+        pthread_t t;
+        if (pthread_create(&t, 0, job_worker, 0) == 0) { pthread_detach(t); g_workers_on++; }
+    }
+}
+
+void ge_flush(void) {
+    if (!g_jobs) return;
+    uint64_t n = atomic_load(&g_jn);
+    while (g_jsub < n) {
+        Job *J = &g_jobs[g_jsub % JOB_CAP];
+        while (!atomic_load_explicit(&J->done, memory_order_acquire))
+            if (!job_try(&g_main_scratch)) __asm__ volatile("yield");
+        if (!J->skip && J->n) gpu_draw(&J->dr, J->out, J->n);
+        g_jsub++;
+    }
+    g_out_used = g_idx_used = 0;
+}
+
+static void prim(uint32_t arg) {
+    int count = (int)(arg & 0xFFFF), type = (arg >> 16) & 7;
+    if (count <= 0) return;
+    uint64_t fr = gpu_frame();
+    if (fr != g_frame_seen) g_frame_seen = fr;
+    VFmt f;
+    vfmt_decode(R[0x12], &f);
+    if (!f.pos) return;
+    if (!g_jobs) jobs_init();
+    if (atomic_load(&g_jn) - g_jsub >= JOB_CAP || g_out_used + count * 3 > OUT_CAP || g_idx_used + count > IDX_CAP) ge_flush();
+    Job *J = &g_jobs[atomic_load(&g_jn) % JOB_CAP];
+    /* texture first: binding a render target flushes, which recycles the arenas */
+    int topo = type == 0 ? GPU_POINTS : (type <= 2 ? GPU_LINES : GPU_TRIANGLES);
+    fill_state(&J->dr, topo);
+    J->dr.ui = f.through;
+    int tw, th;
+    bind_texture(&J->dr, &tw, &th);
+    J->idx = g_idx_arena + g_idx_used; g_idx_used += count;
+    J->out = g_out_arena + g_out_used; g_out_used += count * 3;
+    /* indices */
+    int lo = 0, hi = count - 1;
+    if (f.idx) {
+        lo = 65535; hi = 0;
+        for (int i = 0; i < count; i++) {
+            int v = f.idx == 1 ? MEM_R8(g_iaddr + (uint32_t)i) : MEM_R16(g_iaddr + (uint32_t)(2 * i));
+            J->idx[i] = (uint16_t)v;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        g_iaddr += (uint32_t)(count * (f.idx == 1 ? 1 : 2));
+    } else {
+        for (int i = 0; i < count; i++) J->idx[i] = (uint16_t)i;
+    }
+    /* Pose smoothing: the game re-poses some characters only every other frame
+       (animation LOD); draw them between the last two poses. */
+    float save_bone[96], save_world[12];
+    int smoothed = 0;
+    if (f.wt && !f.through && g_pose_smooth) smoothed = pose_smooth(fr, f.nw, save_bone, save_world);
+    if (!f.through) xf_setup();
+    J->f = f; J->type = type; J->count = count; J->lo = lo; J->hi = hi; J->tw = tw; J->th = th;
+    J->stride = f.size * f.nmorph; J->topo = topo; J->cull_mode = g_cull_mode; J->vaddr = g_vaddr;
+    J->x = X;
+    memcpy(J->R, R, sizeof J->R);
+    memcpy(J->bone, g_bone, sizeof J->bone); memcpy(J->world, g_world, sizeof J->world);
+    memcpy(J->view, g_view, sizeof J->view); memcpy(J->proj, g_proj, sizeof J->proj); memcpy(J->tgen, g_tgen, sizeof J->tgen);
+    if (smoothed) { memcpy(g_bone, save_bone, sizeof save_bone); memcpy(g_world, save_world, sizeof save_world); }
+    if (!f.idx) g_vaddr += (uint32_t)(count * J->stride);
+    g_st_xf += (uint64_t)(hi - lo + 1);
+    g_st_idx += (uint64_t)count;
+    if (!f.through) g_draws3d++;
     g_frame_draws++;
-    if (g_dbg_last && (g_frame_draws < g_dbg_first || g_frame_draws > g_dbg_last)) return;
-    if (n) gpu_draw(&dr, g_out, n);
+    J->skip = g_dbg_last && (g_frame_draws < g_dbg_first || g_frame_draws > g_dbg_last);
+    J->n = 0;
+    J->done = 0;
+    /* a new texture or palette lives in a shared buffer: draw this one now */
+    if (g_dump || g_ge_sync || J->dr.tex_rgba || J->dr.clut_rgba || !g_workers_on) {
+        ge_flush();
+        job_exec(J, &g_main_scratch);
+        if (!J->skip && J->n) gpu_draw(&J->dr, J->out, J->n);
+        return;
+    }
+    atomic_store(&g_jn, atomic_load(&g_jn) + 1);
+    if (atomic_load(&g_idle)) { pthread_mutex_lock(&g_jmu); pthread_cond_signal(&g_jcv); pthread_mutex_unlock(&g_jmu); }
 }
 
 /* block transfer: rectangle copy in guest memory */
 static void transfer(uint32_t arg) {
+    ge_flush();
     int bpp = (arg & 1) ? 4 : 2;
     uint32_t src = vram_or_ram(((R[0xB3] & 0xFF0000) << 8) | (R[0xB2] & 0xFFFFFF));
     uint32_t dst = vram_or_ram(((R[0xB5] & 0xFF0000) << 8) | (R[0xB4] & 0xFFFFFF));

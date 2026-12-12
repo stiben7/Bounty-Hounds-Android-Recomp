@@ -257,7 +257,10 @@ static void ge_call_back(Ctx *c, uint32_t func, uint32_t a0, uint32_t a1, uint32
     *c = saved;
 }
 
-static void ge_walk(Ctx *c, GeList *l) {
+void ge_flush(void);
+static void ge_walk_list(Ctx *c, GeList *l);
+static void ge_walk(Ctx *c, GeList *l) { ge_walk_list(c, l); ge_flush(); }
+static void ge_walk_list(Ctx *c, GeList *l) {
     int budget = 1 << 22;
     while (!l->done && budget-- > 0) {
         if (l->stall && l->pc == l->stall) return;
@@ -279,7 +282,7 @@ static void ge_walk(Ctx *c, GeList *l) {
             uint32_t next = MEM_R32(l->pc);
             if ((next >> 24) == 0x0C) {                                              /* SIGNAL+END */
                 l->pc += 4;
-                if (g_ge_cb_set) ge_call_back(c, g_ge_cb[0], arg & 0xFFFF, g_ge_cb[1], here);
+                if (g_ge_cb_set) ge_flush(), ge_call_back(c, g_ge_cb[0], arg & 0xFFFF, g_ge_cb[1], here);
             }
             break;
         }
@@ -288,7 +291,7 @@ static void ge_walk(Ctx *c, GeList *l) {
             if ((next >> 24) == 0x0C) {
                 l->done = 1;
                 g_hle_stats.ge_lists++;
-                if (g_ge_cb_set) ge_call_back(c, g_ge_cb[2], arg & 0xFFFF, g_ge_cb[3], here);
+                if (g_ge_cb_set) ge_flush(), ge_call_back(c, g_ge_cb[2], arg & 0xFFFF, g_ge_cb[3], here);
             }
             break;
         }
