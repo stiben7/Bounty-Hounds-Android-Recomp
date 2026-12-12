@@ -1171,7 +1171,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
             uint64_t key = scaled_key(d->tex_key), hk = hd_key(d->tex_key);
             Tex *t = hd_was ? find_tex(hk) : 0;
             if (!t) t = find_tex(key);
-            int anim = !t && tex_volatile(d->tex_addr, d->tex_key, V.frame_no);
+            int anim = !t && tex_volatile(d->tex_addr, d->tex_dkey, V.frame_no);   /* palette swaps don't count */
             if (anim) {
                 uint64_t rk = raw_key(d->tex_key);
                 t = find_tex(rk);

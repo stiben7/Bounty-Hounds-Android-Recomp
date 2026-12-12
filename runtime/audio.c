@@ -4,7 +4,7 @@
 
 #define CHANNELS 8
 #define RING 16384                       /* frames per channel (power of two) */
-#define MAX_LAG 4096                     /* drop audio beyond this much latency */
+#define MAX_LAG 8192                     /* drop audio beyond this much latency */
 
 typedef struct {
     int16_t buf[RING * 2];

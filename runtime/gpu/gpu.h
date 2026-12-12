@@ -48,6 +48,7 @@ typedef struct {
     int tex_mode;
     uint64_t tex_key;
     uint32_t tex_addr;                          /* PSP address of the texture data */
+    uint64_t tex_dkey;                          /* hash of the pixel data only (palette excluded) */
     int tex_w, tex_h;                           /* PSP texture size */
     const uint32_t *tex_rgba;                   /* set when the backend lacks tex_key */
     uint32_t tex_rt_addr;                       /* for GPU_TEX_RT */

@@ -236,6 +236,8 @@ static struct {
     /* viewport, folded: clip.x = ax * w + bx * x, ... */
     float ax, bx, ay, by, az, bz;
     float uvs[4], fog[2];
+    int need_world;
+    float wv[12];                   /* view * world, for draws without lighting */
 } X;
 
 static void light_setup(void) {
@@ -442,7 +444,8 @@ static void decode_texture(int w, int h) {
 }
 
 /* per-frame memo so each texture's data is hashed once a frame */
-typedef struct { uint64_t params, key, frame; } TexMemo;
+typedef struct { uint64_t params, key, dkey, frame; } TexMemo;
+static uint64_t g_tex_dkey;            /* last texture_key: hash of the pixel data alone, palette excluded */
 static TexMemo g_memo[1024];
 
 static uint64_t texture_key(int w, int h) {
@@ -450,16 +453,20 @@ static uint64_t texture_key(int w, int h) {
     uint32_t a = tex_addr(0);
     uint64_t params = ((uint64_t)a << 32) ^ ((uint64_t)fmt << 28) ^ ((uint64_t)w << 16) ^ ((uint64_t)h << 4) ^
                       ((uint64_t)bufw << 40) ^ (R[0xC2] & 1);
-    if (fmt >= 4 && fmt <= 7) params ^= g_clut_hash * 31 + R[0xC5];
+    uint64_t pal = fmt >= 4 && fmt <= 7 ? g_clut_hash * 31 + R[0xC5] : 0;
+    uint64_t data_params = params;
+    params ^= pal;
     uint64_t frame = gpu_frame();
     TexMemo *m = &g_memo[(params ^ (params >> 17)) & 1023];
-    if (m->params == params && m->frame == frame) return m->key;
+    if (m->params == params && m->frame == frame) { g_tex_dkey = m->dkey; return m->key; }
     int bpp = fmt <= 10 ? k_bpp[fmt] : 32;
     if (bufw < w) bufw = w;
     size_t bytes = (size_t)bufw * (size_t)h * (size_t)bpp / 8;
     if (bytes > 4u << 20) bytes = 4u << 20;
-    uint64_t key = hash_bytes(MEM_PTR(a), bytes, params);
-    m->params = params; m->key = key; m->frame = frame;
+    uint64_t dkey = hash_bytes(MEM_PTR(a), bytes, data_params);
+    uint64_t key = dkey ^ (pal * 0x9E3779B97F4A7C15ull);
+    m->params = params; m->key = key; m->dkey = dkey; m->frame = frame;
+    g_tex_dkey = dkey;
     return key;
 }
 
@@ -485,6 +492,12 @@ static void xf_setup(void) {
     X.uvs[0] = f24(R[0x48]); X.uvs[1] = f24(R[0x49]); X.uvs[2] = f24(R[0x4A]); X.uvs[3] = f24(R[0x4B]);
     X.fog[0] = f24(R[0xCD]); X.fog[1] = f24(R[0xCE]);
     if (R[0x17] & 1) light_setup();
+    X.need_world = (R[0x17] & 1) || (R[0xC0] & 3) == 2;
+    if (!X.need_world) {
+        /* columns: x, y, z axes then translation (m43 layout) */
+        for (int c = 0; c < 3; c++) m43_dir(g_view, g_world + 3 * c, X.wv + 3 * c);
+        m43_point(g_view, g_world + 9, X.wv + 9);
+    }
 }
 
 static void to_target(float *clip, int through, const float *spos) {
@@ -524,23 +537,25 @@ static void transform(const VFmt *f, const DVert *d, GpuVertex *o, int tw, int t
         float p[3], n[3] = {0, 0, 1};
         memcpy(p, d->pos, sizeof p);
         if (f->nrm) memcpy(n, d->nrm, sizeof n);
-        if (f->wt) {                 /* skinning */
-            float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0}, t[3];
+        if (f->wt) {                 /* skinning: blend the bone matrices, then transform once */
+            float b[12] = {0};
             for (int i = 0; i < f->nw; i++) {
-                if (d->w[i] == 0) continue;
-                m43_point(g_bone + 12 * i, p, t);
-                for (int k = 0; k < 3; k++) sp[k] += d->w[i] * t[k];
-                m43_dir(g_bone + 12 * i, n, t);
-                for (int k = 0; k < 3; k++) sn[k] += d->w[i] * t[k];
+                float w = d->w[i];
+                if (w == 0) continue;
+                const float *m = g_bone + 12 * i;
+                for (int k = 0; k < 12; k++) b[k] += w * m[k];
             }
-            memcpy(p, sp, sizeof p);
-            memcpy(n, sn, sizeof n);
+            float t[3];
+            m43_point(b, p, t); memcpy(p, t, sizeof p);
+            m43_dir(b, n, t); memcpy(n, t, sizeof n);
         }
-        float wp[3], wn[3], vp[3], clip[4];
-        m43_point(g_world, p, wp);
-        m43_dir(g_world, n, wn);
-        norm3(wn);
-        m43_point(g_view, wp, vp);
+        float wp[3], wn[3] = {0, 0, 1}, vp[3], clip[4];
+        if (X.need_world) {          /* lighting / environment mapping work in world space */
+            m43_point(g_world, p, wp);
+            m43_dir(g_world, n, wn);
+            norm3(wn);
+            m43_point(g_view, wp, vp);
+        } else m43_point(X.wv, p, vp);
         float v4[3] = {vp[0], vp[1], vp[2]};
         m44_point(g_proj, v4, clip);
         if (R[0x17] & 1) light_vertex(d, wp, wn, c0, c1);
@@ -672,11 +687,78 @@ static void bind_texture(GpuDraw *dr, int *tw, int *th) {
     uint64_t key = texture_key(w, h);
     dr->tex_key = key;
     dr->tex_addr = a;
+    dr->tex_dkey = g_tex_dkey;
     if (dr->tex_mode != GPU_TEX_RT) dr->tex_mode = GPU_TEX_IMAGE;
     if (!gpu_tex_has(key)) {
         decode_texture(w, h);
         dr->tex_rgba = g_tex_rgba;
     }
+}
+
+int g_pose_smooth = 1;
+/* One slot per drawn character mesh instance. Instances sharing a model (same
+   vertex address) are told apart by where they are, not by draw order.
+   Pose (bones) and placement (world matrix) are tracked separately: a walking
+   enemy may move every frame while its legs animate every other frame. */
+typedef struct { uint64_t h; float last[96]; } PoseTrack;
+typedef struct { uint32_t va; int nw; uint64_t fr; PoseTrack b, w; } PoseSlot;
+#define POSE_N 512
+static PoseSlot g_pose[POSE_N];
+
+static float pose_dist2(const float *a, const float *b) {
+    float dx = a[9] - b[9], dy = a[10] - b[10], dz = a[11] - b[11];
+    return dx * dx + dy * dy + dz * dz;
+}
+static void track_reset(PoseTrack *t, const float *now, int n, uint64_t h, uint64_t fr) {
+    (void)fr; t->h = h; memcpy(t->last, now, sizeof(float) * n);
+}
+/* Draw the average of this frame's values and the previous frame's. Values the
+   game updates every other frame (A A B B C) become a steady glide (A A A.5 B B.5);
+   values that change every frame only lag by half a frame. 1: out filled. */
+static int track_step(PoseTrack *t, const float *now, int n, uint64_t h, uint64_t fr, int gap, float *out) {
+    (void)fr;
+    int ok = gap == 1;
+    if (ok) for (int i = 0; i < n; i++) out[i] = 0.5f * (now[i] + t->last[i]);
+    t->h = h; memcpy(t->last, now, sizeof(float) * n);
+    return ok;
+}
+
+/* returns 1 if g_bone/g_world were replaced (originals saved for restoring) */
+static int pose_smooth(uint64_t fr, int nw, float *save_bone, float *save_world) {
+    uint32_t va = g_vaddr;
+    int nb = (nw ? nw : 1) * 12;
+    uint64_t hb = hash_bytes((const uint8_t *)g_bone, sizeof(float) * nb, 1);
+    uint64_t hw = hash_bytes((const uint8_t *)g_world, sizeof g_world, 2);
+
+    PoseSlot *p = 0, *free_s = 0;
+    float best = 1e30f;
+    int start = (int)((va >> 4) * 2654435761u % POSE_N);
+    for (int n = 0; n < 32; n++) {
+        PoseSlot *c = &g_pose[(start + n) % POSE_N];
+        if (c->va == va && c->nw == nw && c->fr != fr) {
+            if (c->w.h == hw && c->b.h == hb) { p = c; break; }
+            float d = pose_dist2(c->w.last, g_world);
+            if (d < best) { best = d; p = c; }
+        } else if (!free_s && (c->va == 0 || c->fr + 30 < fr)) free_s = c;
+    }
+    if (!p) {
+        if (!free_s) return 0;
+        p = free_s;
+        p->va = va; p->nw = nw; p->fr = fr;
+        track_reset(&p->b, g_bone, nb, hb, fr);
+        track_reset(&p->w, g_world, 12, hw, fr);
+        return 0;
+    }
+    int gap = (int)(fr - p->fr);
+    p->fr = fr;
+    float ob[96], ow[12];
+    int sb = track_step(&p->b, g_bone, nb, hb, fr, gap, ob);
+    int sw = track_step(&p->w, g_world, 12, hw, fr, gap, ow);
+    if (!sb && !sw) return 0;
+    memcpy(save_bone, g_bone, sizeof(float) * 96); memcpy(save_world, g_world, sizeof(float) * 12);
+    if (sb) memcpy(g_bone, ob, sizeof(float) * nb);
+    if (sw) memcpy(g_world, ow, sizeof ow);
+    return 1;
 }
 
 static void prim(uint32_t arg) {
@@ -707,11 +789,18 @@ static void prim(uint32_t arg) {
     int tw, th;
     bind_texture(&dr, &tw, &th);
     int stride = f.size * f.nmorph;
+    /* Pose smoothing: the game re-poses some characters only every other frame
+       (animation LOD). On a repeated frame, draw them half a step further along
+       (pose + (pose - previous pose) / 2), so they move at the full frame rate. */
+    float save_bone[96], save_world[12];
+    int smoothed = 0;
+    if (f.wt && !f.through && g_pose_smooth) smoothed = pose_smooth(fr, f.nw, save_bone, save_world);
     if (!f.through) xf_setup();
     for (int v = lo; v <= hi; v++) {
         decode_vertex(&f, g_vaddr + (uint32_t)(v * stride), &g_dv[v - lo]);
         transform(&f, &g_dv[v - lo], &g_tv[v - lo], tw, th);
     }
+    if (smoothed) { memcpy(g_bone, save_bone, sizeof save_bone); memcpy(g_world, save_world, sizeof save_world); }
     if (!f.idx) g_vaddr += (uint32_t)(count * stride);
     int flat = !(R[0x50] & 1);
     int n = 0;

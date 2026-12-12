@@ -313,11 +313,14 @@ static int audio_output(Ctx *c, int ch, int blocking, uint32_t lvol, uint32_t rv
         int mono = (a->format & 0x10) != 0;
         audio_submit(ch, (const int16_t *)MEM_PTR(buf), (int)a->samples, mono, (int)(lvol & 0xFFFF), (int)(rvol & 0xFFFF));
     }
+    /* the mixer may run up to AUDIO_LEAD_US ahead of playback, so a busy frame on
+       the game thread does not starve the output (which crackles) */
+    const uint64_t AUDIO_LEAD_US = 50000;
     uint64_t dur = (uint64_t)a->samples * 1000000ull / 44100ull, now = k_now_us();
-    if (a->next_us > now + dur && !blocking) return (int)0x80260002;  /* busy */
-    if (a->next_us > now) {
+    if (a->next_us > now + dur + AUDIO_LEAD_US && !blocking) return (int)0x80260002;  /* busy */
+    if (a->next_us > now + AUDIO_LEAD_US) {
         k_lock();
-        k_delay(a->next_us - now, 0);
+        k_delay(a->next_us - AUDIO_LEAD_US - now, 0);
         k_unlock();
         now = k_now_us();
     }
@@ -435,6 +438,9 @@ H(IoReadAsync) {
 static void async_wait(Ctx *c) {
     HFile *f = hfile(A0);
     if (!f) { RET(ERR_BADF); return; }
+    /* a result is handed out once; asking again without a new async call is an
+       error (SCE_KERNEL_ERROR_NOASYNC). Games poll every frame and act on 0. */
+    if (!f->async_pending) { RET(0x8002032Au); return; }
     if (A1) { MEM_W32(A1, (uint32_t)f->async_result); MEM_W32(A1 + 4, (uint32_t)((uint64_t)f->async_result >> 32)); }
     f->async_pending = 0;
     RET(0);
