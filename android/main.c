@@ -21,6 +21,8 @@
 #include "../runtime/gpu/gpu.h"
 #include <jni.h>
 
+static volatile int g_touch_on = 1;   /* setting: the invisible touch controls */
+
 /* settings bridge for GameActivity.java (the settings panel) */
 JNIEXPORT void JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeSet(JNIEnv *env, jclass cls, jint id, jfloat v) {
     (void)env; (void)cls;
@@ -32,6 +34,11 @@ JNIEXPORT void JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeSet(JN
     case 3: g_audio_volume = v < 0 ? 0 : v > 1 ? 1 : v; break;
     case 5: g_gpu_settings.tex_dump = v != 0; break;
     case 6: g_gpu_settings.tex_hd = v != 0; break;
+    case 7: g_gpu_settings.relief = v < 0 ? 0 : v > 2 ? 2 : v; break;
+    case 8: g_touch_on = v != 0; break;
+    case 9: g_gpu_settings.no_fog = v != 0; break;
+    case 11: g_gpu_settings.ao = v; break;
+    case 10: g_gpu_settings.view_dist = v < 1 ? 1 : v > 4 ? 4 : v; break;
     }
 }
 JNIEXPORT jlong JNICALL Java_io_github_stiben7_bhrecomp_GameActivity_nativeFrames(JNIEnv *env, jclass cls) {
@@ -167,12 +174,18 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
     if (src & AINPUT_SOURCE_JOYSTICK) {
         g_hle_input.lx = axis(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_X, 0));
         g_hle_input.ly = axis(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Y, 0));
+        g_hle_input.rx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Z, 0);
+        g_hle_input.ry = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RZ, 0);
         float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0), hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
         uint32_t d = (hx < -0.5f ? B_LEFT : 0) | (hx > 0.5f ? B_RIGHT : 0) | (hy < -0.5f ? B_UP : 0) | (hy > 0.5f ? B_DOWN : 0);
         g_hle_input.buttons = (g_hle_input.buttons & ~(uint32_t)(B_LEFT | B_RIGHT | B_UP | B_DOWN)) | d;
         return 1;
     }
     if (!(src & AINPUT_SOURCE_TOUCHSCREEN)) return 0;
+    if (!g_touch_on) {                      /* off: release anything still held by touch */
+        if (g_touch_buttons) { g_hle_input.buttons &= ~g_touch_buttons; g_touch_buttons = 0; g_hle_input.lx = g_hle_input.ly = 128; }
+        return 0;
+    }
     int32_t action = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
     float W = (float)ANativeWindow_getWidth(app->window), H = (float)ANativeWindow_getHeight(app->window);
     uint32_t buttons = 0;

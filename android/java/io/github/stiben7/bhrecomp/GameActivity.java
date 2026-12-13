@@ -29,7 +29,7 @@ import android.widget.TextView;
    above it. Settings are saved in SharedPreferences and sent to the native
    side through nativeSet. */
 public class GameActivity extends NativeActivity {
-    static final int SET_RENDER_SCALE = 0, SET_TEX_SCALE = 1, SET_LINEAR = 2, SET_VOLUME = 3, SET_POST_FX = 4, SET_TEX_DUMP = 5, SET_TEX_HD = 6;
+    static final int SET_RENDER_SCALE = 0, SET_TEX_SCALE = 1, SET_LINEAR = 2, SET_VOLUME = 3, SET_POST_FX = 4, SET_TEX_DUMP = 5, SET_TEX_HD = 6, SET_RELIEF = 7, SET_TOUCH = 8, SET_NO_FOG = 9, SET_VIEW_DIST = 10, SET_AO = 11;
 
     /* NativeActivity loads the library on its own, which Java's JNI lookup does not see */
     static { System.loadLibrary("bhrecomp"); }
@@ -84,6 +84,11 @@ public class GameActivity extends NativeActivity {
         nativeSet(SET_VOLUME, prefs.getFloat("volume", 1f));
         nativeSet(SET_POST_FX, prefs.getBoolean("post_fx", true) ? 1 : 0);
         nativeSet(SET_TEX_HD, prefs.getBoolean("tex_hd", true) ? 1 : 0);
+        nativeSet(SET_RELIEF, prefs.getBoolean("relief", true) ? 1 : 0);
+        nativeSet(SET_TOUCH, prefs.getBoolean("touch", true) ? 1 : 0);
+        nativeSet(SET_NO_FOG, prefs.getBoolean("no_fog", false) ? 1 : 0);
+        nativeSet(SET_AO, prefs.getBoolean("ao", true) ? 1 : 0);
+        nativeSet(SET_VIEW_DIST, Math.min(prefs.getFloat("view_dist", 1f), 4f));
         nativeSet(SET_TEX_DUMP, prefs.getBoolean("tex_dump", false) ? 1 : 0);
     }
 
@@ -320,6 +325,25 @@ public class GameActivity extends NativeActivity {
             prefs.edit().putBoolean("tex_hd", v == 1).apply();
             nativeSet(SET_TEX_HD, v);
         });
+        toggle(body, "Surface relief lighting", prefs.getBoolean("relief", true), v -> {
+            prefs.edit().putBoolean("relief", v == 1).apply();
+            nativeSet(SET_RELIEF, v);
+        });
+        toggle(body, "Ambient occlusion (contact shadows)", prefs.getBoolean("ao", true), v -> {
+            prefs.edit().putBoolean("ao", v == 1).apply();
+            nativeSet(SET_AO, v);
+        });
+        toggle(body, "Remove fog", prefs.getBoolean("no_fog", false), v -> {
+            prefs.edit().putBoolean("no_fog", v == 1).apply();
+            nativeSet(SET_NO_FOG, v);
+        });
+        final float[] dists = {1, 2, 3, 4};
+        int di = 0;
+        for (int i = 0; i < dists.length; i++) if (dists[i] == prefs.getFloat("view_dist", 1f)) di = i;
+        segmented(body, "View distance", new String[] {"Game", "2×", "3×", "4×"}, di, i -> {
+            prefs.edit().putFloat("view_dist", dists[i]).apply();
+            nativeSet(SET_VIEW_DIST, dists[i]);
+        });
         toggle(body, "Dump textures for packs (textures/dump)", prefs.getBoolean("tex_dump", false), v -> {
             prefs.edit().putBoolean("tex_dump", v == 1).apply();
             nativeSet(SET_TEX_DUMP, v);
@@ -332,6 +356,12 @@ public class GameActivity extends NativeActivity {
         toggle(body, "Post effects (glow, depth blur)", prefs.getBoolean("post_fx", true), v -> {
             prefs.edit().putBoolean("post_fx", v == 1).apply();
             nativeSet(SET_POST_FX, v);
+        });
+
+        section(body, "Controls");
+        toggle(body, "Touch controls (left half: stick, right half: buttons)", prefs.getBoolean("touch", true), v -> {
+            prefs.edit().putBoolean("touch", v == 1).apply();
+            nativeSet(SET_TOUCH, v);
         });
 
         section(body, "Audio");

@@ -44,7 +44,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
     _exit(128 + sig);
 }
 
+int cam_hook(Ctx *c, uint32_t addr);
 void recomp_call_indirect(Ctx *c, uint32_t addr) {
+    if (__builtin_expect(addr == 0x088d9468u, 0) && cam_hook(c, addr)) return;
     unsigned lo = 0, hi = g_func_count;
     while (lo < hi) {
         unsigned mid = (lo + hi) / 2;

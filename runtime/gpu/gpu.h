@@ -15,6 +15,7 @@ typedef struct {
     float u, v;                 /* normalized texture coordinates */
     uint32_t c0, c1;            /* RGBA8 (R in the low byte): primary, specular */
     float fog;                  /* fog factor, 1 = no fog */
+    float vx, vy, vz;           /* view-space position (3D draws), for per-pixel relief */
 } GpuVertex;
 
 enum { GPU_TRIANGLES, GPU_LINES, GPU_POINTS };
@@ -33,6 +34,7 @@ enum { GPU_TEX_NONE, GPU_TEX_IMAGE, GPU_TEX_RT };
 #define GF_DEPTHSRC   0x2000    /* ... its depth buffer, not its colors */
 #define GF_PREMUL     0x4000    /* backend: upscaled texture drawn without alpha blending: rgb *= a */
 #define GF_AMID       0x8000    /* backend: upscaled texture under alpha test: threshold at least 50% */
+#define GF_RELIEF     0x10000   /* backend: per-pixel relief lighting from texture brightness */
 
 typedef struct {
     /* render target */
@@ -64,6 +66,8 @@ typedef struct {
     uint32_t flags;
     float texenv[4], fogcolor[4];
     float aref, amask;
+    float light[4];             /* key light in view space: xyz direction (w 0) or position (w 1) */
+    float zl[7];                /* 3D draws: depth -> view position (k0 k1 ax sx ay sy, valid) */
 } GpuDraw;
 
 typedef struct {
@@ -74,10 +78,17 @@ typedef struct {
     int tex_scale;              /* UI/texture upscaling: 1 off, 2..32 (Scale2x) */
     int tex_dump;               /* save each new texture to <tex dir>/dump/<hash>.png */
     int tex_hd;                 /* use <tex dir>/replace/<hash>.bht when present */
+    float relief;               /* surface relief lighting strength, 0 = off */
+    float ao;                   /* ambient occlusion strength, 0 = off */
+    int no_fog;                 /* ignore the game's distance fog */
+    float view_dist;            /* camera far distance multiplier (1 = the game's) */
 } GpuSettings;
+extern float g_gpu_relief_dbg[2];
+extern float g_gpu_ao_dbg[3];   /* debug: <dir>/relief "<height> <strength>" overrides */
 extern char g_gpu_tex_dir[512];  /* texture pack folder ("" = none) */
 
 extern GpuSettings g_gpu_settings;
+extern int g_gpu_no_mips;           /* debug: <dir>/no_mips present = sample the top level only */
 extern uint32_t g_gpu_debug_rt;     /* debug: present this render target instead of the frame */
 
 /* backend */

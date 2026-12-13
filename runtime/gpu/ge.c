@@ -35,12 +35,47 @@ static int g_cull_mode;   /* debug: 0 = normal, 1 = flipped, 2 = off */
 void ge_flush(void);
 static int g_ge_sync;   /* debug: <dir>/ge_sync present = vertex work on the GE thread only */
 static uint64_t g_st_xf, g_st_idx;   /* vertices transformed / indices drawn */
+/* Targets (colour and depth) of the draws queued since the last flush. A
+   texture in VRAM may be one of them; only then must the queue drain before
+   bind_texture asks the backend whether it is a live render target. Most
+   textures in VRAM are plain images, and draining for each one serialised the
+   worker threads. */
+#define PEND_MAX 8
+static uint32_t g_pend_fb[PEND_MAX], g_pend_zb[PEND_MAX];
+static int g_pend_n, g_pend_all;
+static void pend_add(uint32_t fb, uint32_t zb) {
+    for (int i = 0; i < g_pend_n; i++) if (g_pend_fb[i] == fb && g_pend_zb[i] == zb) return;
+    if (g_pend_n == PEND_MAX) { g_pend_all = 1; return; }   /* too many: assume any */
+    g_pend_fb[g_pend_n] = fb; g_pend_zb[g_pend_n] = zb; g_pend_n++;
+}
+/* could a queued draw be writing the target that holds VRAM address va? */
+static int pend_hits(uint32_t va) {
+    if (g_pend_all) return 1;
+    va = (va & 0x001FFFFFu) | 0x04000000u;
+    for (int i = 0; i < g_pend_n; i++) {
+        uint32_t f = (g_pend_fb[i] & 0x001FFFFFu) | 0x04000000u, z = (g_pend_zb[i] & 0x001FFFFFu) | 0x04000000u;
+        if (va - f < 0x88000u || f - va < 0x88000u) return 1;     /* within a 512x272x4 frame either way */
+        if (va - z < 0x88000u || z - va < 0x88000u) return 1;
+    }
+    return 0;
+}
+
 
 void ge_frame_end(const char *dir) {
     char path[600], trig[600];
     if (g_dbg_tick % 30 == 0) {
         snprintf(trig, sizeof trig, "%s/ge_sync", dir);
         g_ge_sync = access(trig, 0) == 0;
+        snprintf(trig, sizeof trig, "%s/relief", dir);
+        FILE *rf = fopen(trig, "r");
+        g_gpu_relief_dbg[0] = g_gpu_relief_dbg[1] = 0;
+        if (rf) { if (fscanf(rf, "%f %f", &g_gpu_relief_dbg[0], &g_gpu_relief_dbg[1]) != 2) g_gpu_relief_dbg[0] = 0; fclose(rf); }
+        snprintf(trig, sizeof trig, "%s/no_mips", dir);
+        g_gpu_no_mips = access(trig, 0) == 0;
+        snprintf(trig, sizeof trig, "%s/ao", dir);          /* debug: "radius strength distance" */
+        rf = fopen(trig, "r");
+        g_gpu_ao_dbg[0] = g_gpu_ao_dbg[1] = g_gpu_ao_dbg[2] = 0;
+        if (rf) { if (fscanf(rf, "%f %f %f", &g_gpu_ao_dbg[0], &g_gpu_ao_dbg[1], &g_gpu_ao_dbg[2]) != 3) g_gpu_ao_dbg[0] = 0; fclose(rf); }
     }
     if (g_dump) { fclose(g_dump); g_dump = 0; fprintf(stderr, "[ge] frame dump written (%d draws)\n", g_dump_n); return; }
     int n3d = g_draws3d;
@@ -73,7 +108,7 @@ void ge_frame_end(const char *dir) {
     g_dump_n = 0;
 }
 
-GpuSettings g_gpu_settings = {4.0f, 0, 1, 1, 4, 0, 1};
+GpuSettings g_gpu_settings = {4.0f, 0, 1, 1, 4, 0, 1, 0, 0, 0, 1.0f};
 
 static float f24(uint32_t v) { uint32_t u = v << 8; float f; memcpy(&f, &u, 4); return f; }
 
@@ -517,6 +552,9 @@ static void xf_setup(void) {
     X.az = cz / 65535.0f; X.bz = sz / 65535.0f;
     X.uvs[0] = f24(R[0x48]); X.uvs[1] = f24(R[0x49]); X.uvs[2] = f24(R[0x4A]); X.uvs[3] = f24(R[0x4B]);
     X.fog[0] = f24(R[0xCD]); X.fog[1] = f24(R[0xCE]);
+    /* longer view distance: the fog starts and ends that much farther away too
+       (fog = (z + end) * scale, view-space z) */
+    if (g_gpu_settings.view_dist > 1 && X.fog[1] != 0) { X.fog[0] *= g_gpu_settings.view_dist; X.fog[1] /= g_gpu_settings.view_dist; }
     if (R[0x17] & 1) light_setup();
     X.need_world = (R[0x17] & 1) || (R[0xC0] & 3) == 2;
     if (!X.need_world) {
@@ -562,6 +600,7 @@ static void transform(const Job *J, const VFmt *f, const DVert *d, GpuVertex *o,
         o->x = clip[0]; o->y = clip[1]; o->z = clip[2]; o->w = clip[3];
         o->u = tw ? uv[0] / (float)tw : 0;
         o->v = th ? uv[1] / (float)th : 0;
+        o->vx = o->vy = o->vz = 0;
     } else {
         float p[3], n[3] = {0, 0, 1};
         memcpy(p, d->pos, sizeof p);
@@ -585,6 +624,7 @@ static void transform(const Job *J, const VFmt *f, const DVert *d, GpuVertex *o,
             norm3(wn);
             m43_point(g_view, wp, vp);
         } else m43_point(Xp->wv, p, vp);
+        o->vx = vp[0]; o->vy = vp[1]; o->vz = vp[2];
         float v4[3] = {vp[0], vp[1], vp[2]};
         m44_point(g_proj, v4, clip);
         if (R[0x17] & 1) light_vertex(Xp, d, wp, wn, c0, c1);
@@ -656,7 +696,7 @@ static void fill_state(GpuDraw *dr, int topology) {
         dr->aref = (float)((R[0xDB] >> 8) & 255);
         dr->amask = (float)((R[0xDB] >> 16) & 255);
     }
-    if ((R[0x1F] & 1) && !((R[0x12] >> 23) & 1)) {
+    if ((R[0x1F] & 1) && !((R[0x12] >> 23) & 1) && !g_gpu_settings.no_fog) {
         f |= GF_FOG;
         float fc[3];
         rgb24(R[0xCF], fc);
@@ -689,7 +729,7 @@ static void bind_texture(GpuDraw *dr, int *tw, int *th) {
     uint32_t a = tex_addr(0);
     int fmt = R[0xC3] & 15;
     if ((a & 0x0F000000u) == 0x04000000u) {
-        ge_flush();                                          /* rt state must be current */
+        if (pend_hits(a)) ge_flush();                        /* rt state must be current */
         uint32_t va = (a & 0x001FFFFFu) | 0x04000000u;
         int depth = (a & 0x00600000u) != 0;                  /* depth-buffer mirrors */
         if (fmt <= 3 && !depth) {
@@ -975,6 +1015,25 @@ void ge_flush(void) {
         g_jsub++;
     }
     g_out_used = g_idx_used = 0;
+    g_pend_n = 0; g_pend_all = 0;
+}
+
+/* the light that shapes per-pixel relief, in view space: the brightest game
+   light on lit draws, else a fixed light from the upper left of the view
+   (the world is mostly prelit) */
+static void key_light(float out[4]) {
+    out[0] = -0.35f; out[1] = 0.55f; out[2] = 0.76f; out[3] = 0;
+    if (!(R[0x17] & 1) || !X.any) return;
+    const LightC *best = 0;
+    float bw = 0;
+    for (int l = 0; l < 4; l++) {
+        const LightC *c = &X.l[l];
+        float w = c->on ? c->ld[0] + c->ld[1] + c->ld[2] : 0;
+        if (w > bw) { bw = w; best = c; }
+    }
+    if (!best) return;
+    if (best->type == 0) { m43_dir(g_view, best->L, out); norm3(out); out[3] = 0; }
+    else { m43_point(g_view, best->pos, out); out[3] = 1; }
 }
 
 static void prim(uint32_t arg) {
@@ -1015,7 +1074,19 @@ static void prim(uint32_t arg) {
     float save_bone[96], save_world[12];
     int smoothed = 0;
     if (f.wt && !f.through && g_pose_smooth) smoothed = pose_smooth(fr, f.nw, save_bone, save_world);
-    if (!f.through) xf_setup();
+    if (!f.through) {
+        xf_setup();
+        key_light(J->dr.light);
+        /* for ambient occlusion: depth d -> view z = k1 / (d - k0), screen x = ax + sx * x / z */
+        J->dr.zl[6] = 0;
+        if (g_proj[11] != 0 && g_proj[0] != 0 && g_proj[5] != 0 && X.bz != 0) {
+            float p11 = g_proj[11];
+            J->dr.zl[0] = X.az + X.bz * g_proj[10] / p11; J->dr.zl[1] = X.bz * g_proj[14] / p11;
+            J->dr.zl[2] = X.ax; J->dr.zl[3] = X.bx * g_proj[0] / p11;
+            J->dr.zl[4] = X.ay; J->dr.zl[5] = X.by * g_proj[5] / p11;
+            J->dr.zl[6] = J->dr.zl[1] != 0;
+        }
+    }
     J->f = f; J->type = type; J->count = count; J->lo = lo; J->hi = hi; J->tw = tw; J->th = th;
     J->stride = f.size * f.nmorph; J->topo = topo; J->cull_mode = g_cull_mode; J->vaddr = g_vaddr;
     J->x = X;
@@ -1038,6 +1109,7 @@ static void prim(uint32_t arg) {
         if (!J->skip && J->n) gpu_draw(&J->dr, J->out, J->n);
         return;
     }
+    pend_add(J->dr.fb_addr, J->dr.zb_addr);
     atomic_store(&g_jn, atomic_load(&g_jn) + 1);
     if (atomic_load(&g_idle)) { pthread_mutex_lock(&g_jmu); pthread_cond_signal(&g_jcv); pthread_mutex_unlock(&g_jmu); }
 }

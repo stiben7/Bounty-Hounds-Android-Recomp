@@ -21,13 +21,13 @@ FLAGS="--target=$TARGET -O2 -fPIC -fwrapv -fno-strict-aliasing -ffp-contract=off
 
 # shaders -> runtime/gpu/shaders.h
 SH=runtime/gpu/shaders
-for s in ge.vert ge.frag present.vert present.frag reint.vert reint.frag; do
+for s in ge.vert ge.frag present.vert present.frag reint.vert reint.frag ao.frag aoblur.frag; do
   if [ ! -f $SH/$s.spv ] || [ $SH/$s -nt $SH/$s.spv ]; then "$GLSLC" -O --target-env=vulkan1.1 $SH/$s -o $SH/$s.spv; fi
 done
 python - <<'PY'
 import struct
 out=['/* generated from shaders/*.spv by build_apk.sh */','#pragma once','#include <stdint.h>']
-for n in ['ge.vert','ge.frag','present.vert','present.frag','reint.vert','reint.frag']:
+for n in ['ge.vert','ge.frag','present.vert','present.frag','reint.vert','reint.frag','ao.frag','aoblur.frag']:
     d=open('runtime/gpu/shaders/'+n+'.spv','rb').read(); w=struct.unpack('<%dI'%(len(d)//4),d)
     out.append('static const uint32_t k_%s[] = {%s};'%(n.replace('.','_'),','.join('0x%08x'%x for x in w)))
 s='\n'.join(out)+'\n'

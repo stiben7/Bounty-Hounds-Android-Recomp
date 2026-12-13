@@ -43,7 +43,7 @@
 #define MAX_RT 32
 #define MAX_PIPE 512
 
-typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; uint64_t key; uint64_t last; int used, scaled, premul_ok; } Tex;
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; uint64_t key; uint64_t last; int used, scaled, premul_ok, levels; } Tex;
 typedef struct {
     int used;
     uint32_t addr, stride, format;
@@ -54,6 +54,10 @@ typedef struct {
     VkImageView cview, dview, dsview;      /* dsview: depth only, for sampling */
     uint32_t zaddr;
     VkFramebuffer fb;
+    VkFramebuffer ao_fb;            /* colour only, for the ambient occlusion pass */
+    float zl[6];                    /* depth -> view position of this frame's 3D scene */
+    int z3d;                        /* depth-writing 3D draws since the last occlusion pass */
+    uint64_t ao_frame;
     uint64_t drawn_frame;
     uint64_t seq;                   /* draw order across targets: newest wins */
 } RT;
@@ -86,6 +90,8 @@ static struct {
     VkShaderModule ge_vs, ge_fs, pr_vs, pr_fs;
     VkPipeline present_pipe;
     VkSampler samplers[8];          /* bit0 linear min, bit1 linear mag, bit2 clamp (both axes) */
+    VkSampler flat_samplers[8];     /* same, top mip level only (debug A/B) */
+    float max_aniso;                /* anisotropic filtering, 1 = off */
     VkSampler present_sampler;
     VkPipelineCache pcache;
     Frame fr[FRAMES];
@@ -118,6 +124,13 @@ static struct {
     VkPipelineLayout reint_layout;
     VkShaderModule ri_vs, ri_fs;
     VkPipeline reint_pipe;
+    /* ambient occlusion */
+    VkRenderPass ao_pass1, ao_pass2;
+    VkPipelineLayout ao_layout;
+    VkPipeline ao_pipe1, ao_pipe2;
+    VkShaderModule ao_vs, ao_fs1, ao_fs2;
+    VkImage ao_img; VkDeviceMemory ao_mem; VkImageView ao_view; VkFramebuffer ao_fb;
+    int ao_w, ao_h;
 } V;
 
 /* --------------------------------------------------------- window handoff */
@@ -161,13 +174,13 @@ static void make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *b
     CK(vkMapMemory(V.dev, *m, 0, size, 0, (void **)map));
 }
 
-static void make_image(int w, int h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                       VkImage *img, VkDeviceMemory *mem, VkImageView *view) {
+static void make_image_mips(int w, int h, int levels, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                            VkImage *img, VkDeviceMemory *mem, VkImageView *view) {
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = fmt;
     ii.extent = (VkExtent3D){(uint32_t)w, (uint32_t)h, 1};
-    ii.mipLevels = 1;
+    ii.mipLevels = (uint32_t)levels;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -184,8 +197,12 @@ static void make_image(int w, int h, VkFormat fmt, VkImageUsageFlags usage, VkIm
     vi.image = *img;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
-    vi.subresourceRange = (VkImageSubresourceRange){aspect, 0, 1, 0, 1};
+    vi.subresourceRange = (VkImageSubresourceRange){aspect, 0, (uint32_t)levels, 0, 1};
     CK(vkCreateImageView(V.dev, &vi, 0, view));
+}
+static void make_image(int w, int h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                       VkImage *img, VkDeviceMemory *mem, VkImageView *view) {
+    make_image_mips(w, h, 1, fmt, usage, aspect, img, mem, view);
 }
 
 static void barrier_image(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
@@ -230,6 +247,9 @@ static void init_device(void) {
     VkPhysicalDeviceFeatures feat = {0}, have;
     vkGetPhysicalDeviceFeatures(V.phys, &have);
     feat.depthClamp = have.depthClamp;
+    feat.samplerAnisotropy = have.samplerAnisotropy;
+    V.max_aniso = have.samplerAnisotropy ? props.limits.maxSamplerAnisotropy : 1.0f;
+    if (V.max_aniso > 16.0f) V.max_aniso = 16.0f;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, 0, 0, 1, &qci, 0, 0, 1, dext, &feat};
     CK(vkCreateDevice(V.phys, &dci, 0, &V.dev));
     vkGetDeviceQueue(V.dev, V.qfam, 0, &V.queue);
@@ -259,7 +279,7 @@ static void init_device(void) {
                                          {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT}};
     VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, 2, b};
     CK(vkCreateDescriptorSetLayout(V.dev, &dli, 0, &V.dsl));
-    VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 96};
     VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &V.dsl, 1, &pr};
     CK(vkCreatePipelineLayout(V.dev, &pli, 0, &V.ge_layout));
     VkPushConstantRange pr2 = {VK_SHADER_STAGE_VERTEX_BIT, 0, 64};
@@ -277,11 +297,17 @@ static void init_device(void) {
         VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         si.minFilter = (i & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         si.magFilter = (i & 2) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        /* textures carry mip chains: trilinear + anisotropic when the game asks for
+           linear minification, nearest mip otherwise (keeps the pixel look) */
+        si.mipmapMode = (i & 1) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
         VkSamplerAddressMode am = (i & 4) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         si.addressModeU = si.addressModeV = si.addressModeW = am;
-        si.maxLod = 0;
+        si.maxLod = VK_LOD_CLAMP_NONE;
+        si.anisotropyEnable = (i & 1) && V.max_aniso > 1.0f;
+        si.maxAnisotropy = si.anisotropyEnable ? V.max_aniso : 1.0f;
         CK(vkCreateSampler(V.dev, &si, 0, &V.samplers[i]));
+        si.maxLod = 0; si.anisotropyEnable = VK_FALSE; si.maxAnisotropy = 1.0f;
+        CK(vkCreateSampler(V.dev, &si, 0, &V.flat_samplers[i]));
     }
     VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.minFilter = si.magFilter = VK_FILTER_LINEAR;
@@ -495,6 +521,7 @@ static void end_pass(void) {
 static void destroy_rt(RT *r) {
     vkDeviceWaitIdle(V.dev);
     vkDestroyFramebuffer(V.dev, r->fb, 0);
+    if (r->ao_fb) vkDestroyFramebuffer(V.dev, r->ao_fb, 0);
     vkDestroyImageView(V.dev, r->cview, 0); vkDestroyImageView(V.dev, r->dview, 0); vkDestroyImageView(V.dev, r->dsview, 0);
     vkDestroyImage(V.dev, r->color, 0); vkDestroyImage(V.dev, r->depth, 0);
     vkFreeMemory(V.dev, r->cmem, 0); vkFreeMemory(V.dev, r->dmem, 0);
@@ -896,26 +923,47 @@ int gpu_rt_live(uint32_t addr) {
 }
 
 static void free_tex(Tex *t) {
-    V.tex_bytes -= (int64_t)t->w * t->h * 4;
+    V.tex_bytes -= (int64_t)t->w * t->h * 4 * (t->levels > 1 ? 4 : 3) / 3;
     vkDestroyImageView(V.dev, t->view, 0);
     vkDestroyImage(V.dev, t->img, 0);
     vkFreeMemory(V.dev, t->mem, 0);
     t->used = 0;
 }
 
+static void tex_barrier(VkCommandBuffer cb, VkImage img, uint32_t lvl, uint32_t n, VkImageLayout from, VkImageLayout to,
+                        VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 0, sa, da, from, to,
+                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, lvl, n, 0, 1}};
+    vkCmdPipelineBarrier(cb, ss, ds, 0, 0, 0, 0, 0, 1, &b);
+}
+
+/* level 0 from the CPU; smaller levels blitted down on the GPU (box filter) */
 static void upload_rgba(Tex *t, int w, int h, const uint32_t *rgba, int fresh) {
     Frame *f = frame();
-    uint32_t bytes = (uint32_t)(w * h * 4);
+    uint32_t bytes = (uint32_t)(w * h * 4), L = t->levels > 1 ? (uint32_t)t->levels : 1;
     if (f->stageoff + bytes > STAGE_SIZE) { LOG("staging full"); return; }
     memcpy(f->stagemap + f->stageoff, rgba, bytes);
-    barrier_image(f->upload, t->img, VK_IMAGE_ASPECT_COLOR_BIT,
-                  fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                  fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkCommandBuffer cb = f->upload;
+    tex_barrier(cb, t->img, 0, L, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy c = {f->stageoff, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
-    vkCmdCopyBufferToImage(f->upload, f->stage, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-    barrier_image(f->upload, t->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    vkCmdCopyBufferToImage(cb, f->stage, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    int mw = w, mh = h;
+    for (uint32_t l = 1; l < L; l++) {
+        tex_barrier(cb, t->img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        int nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1;
+        VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1}, {{0, 0, 0}, {mw, mh, 1}},
+                          {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {{0, 0, 0}, {nw, nh, 1}}};
+        vkCmdBlitImage(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        mw = nw; mh = nh;
+    }
+    if (L > 1)
+        tex_barrier(cb, t->img, 0, L - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    tex_barrier(cb, t->img, L - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     f->stageoff = (f->stageoff + bytes + 255) & ~255u;
     f->upload_used = 1;
 }
@@ -945,9 +993,15 @@ static Tex *create_tex(uint64_t key, int w, int h, const uint32_t *rgba) {
         free_tex(lru);
         g_st_evict++;
     }
-    make_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-               VK_IMAGE_ASPECT_COLOR_BIT, &t->img, &t->mem, &t->view);
-    V.tex_bytes += (int64_t)w * h * 4;
+    /* full mip chain, except for palettes and strips (1-texel-high CLUTs are
+       looked up by coordinate and must never blend levels) */
+    int levels = 1;
+    if (w >= 8 && h >= 8) for (int m = w > h ? w : h; m > 1; m >>= 1) levels++;
+    make_image_mips(w, h, levels, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (levels > 1 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
+                    VK_IMAGE_ASPECT_COLOR_BIT, &t->img, &t->mem, &t->view);
+    t->levels = levels;
+    V.tex_bytes += (int64_t)w * h * 4 * (levels > 1 ? 4 : 3) / 3;
     g_st_create++;
     t->used = 1; t->scaled = 0; t->premul_ok = 1; t->key = key; t->w = w; t->h = h; t->last = V.frame_no;
     upload_rgba(t, w, h, rgba, 1);
@@ -1022,10 +1076,11 @@ static VkPipeline get_pipeline(const GpuDraw *d, float *blend_const) {
                 {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_VERTEX_BIT, V.ge_vs, "main"},
                 {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT, V.ge_fs, "main"}};
             VkVertexInputBindingDescription bd = {0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-            VkVertexInputAttributeDescription ad[5] = {
+            VkVertexInputAttributeDescription ad[6] = {
                 {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 16},
-                {2, 0, VK_FORMAT_R8G8B8A8_UNORM, 24}, {3, 0, VK_FORMAT_R8G8B8A8_UNORM, 28}, {4, 0, VK_FORMAT_R32_SFLOAT, 32}};
-            VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, 0, 0, 1, &bd, 5, ad};
+                {2, 0, VK_FORMAT_R8G8B8A8_UNORM, 24}, {3, 0, VK_FORMAT_R8G8B8A8_UNORM, 28}, {4, 0, VK_FORMAT_R32_SFLOAT, 32},
+                {5, 0, VK_FORMAT_R32G32B32_SFLOAT, 36}};
+            VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, 0, 0, 1, &bd, 6, ad};
             VkPrimitiveTopology topo = d->topology == GPU_POINTS ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
                                        d->topology == GPU_LINES ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, 0, 0, topo};
@@ -1139,7 +1194,130 @@ static void reinterpret_into(RT *r) {
     r->seq = ++V.seq;
 }
 
+/* ------------------------------------------------------ ambient occlusion
+   Once a frame's 3D scene is in a full-screen target, and before its 2D
+   overlay is drawn or anything reads it, darken creases and contact areas
+   from the depth buffer. Pass 1 estimates occlusion at half resolution into
+   V.ao_img; pass 2 averages it 4x4 and multiplies it into the colour. */
+#define AO_MIN_DRAWS 20             /* a menu with one 3D model is not a scene */
+float g_gpu_ao_dbg[3];
+
+static VkRenderPass ao_make_pass(VkFormat fmt) {
+    VkAttachmentDescription at = {0, fmt, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                                  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
+    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_GENERAL};
+    VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 0, 1, &cref, 0, 0};
+    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, 0, 0, 1, &at, 1, &sp};
+    VkRenderPass p;
+    CK(vkCreateRenderPass(V.dev, &rpi, 0, &p));
+    return p;
+}
+
+static VkPipeline ao_make_pipe(VkShaderModule fs, VkRenderPass pass, int multiply) {
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_VERTEX_BIT, V.ao_vs, "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, 0, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, 0, 0, 1, 0, 1, 0};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, 0, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo dss = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba = {0};
+    cba.colorWriteMask = 15;
+    if (multiply) {                 /* colour * occlusion, alpha kept */
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR; cba.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO; cba.colorBlendOp = VK_BLEND_OP_ADD;
+        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE; cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, 0, 0, 0, 0, 1, &cba};
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, 0, 0, 2, dyn};
+    VkGraphicsPipelineCreateInfo gp = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, 0, 0, 2, st, &vi, &ia, 0, &vp, &rs, &ms, &dss, &cb, &ds,
+                                       V.ao_layout, pass, 0};
+    VkPipeline p;
+    CK(vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &gp, 0, &p));
+    return p;
+}
+
+static void ao_init(void) {
+    if (V.ao_pipe1) return;
+    V.ao_vs = shader(k_reint_vert, sizeof k_reint_vert);
+    V.ao_fs1 = shader(k_ao_frag, sizeof k_ao_frag);
+    V.ao_fs2 = shader(k_aoblur_frag, sizeof k_aoblur_frag);
+    VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &V.dsl, 1, &pr};
+    CK(vkCreatePipelineLayout(V.dev, &pli, 0, &V.ao_layout));
+    V.ao_pass1 = ao_make_pass(VK_FORMAT_R8_UNORM);
+    V.ao_pass2 = ao_make_pass(VK_FORMAT_R8G8B8A8_UNORM);
+    V.ao_pipe1 = ao_make_pipe(V.ao_fs1, V.ao_pass1, 0);
+    V.ao_pipe2 = ao_make_pipe(V.ao_fs2, V.ao_pass2, 1);
+}
+
+/* the half-resolution occlusion image, at least w x h */
+static void ao_image(int w, int h) {
+    if (V.ao_img && V.ao_w >= w && V.ao_h >= h) return;
+    if (V.ao_img) {
+        vkDeviceWaitIdle(V.dev);
+        vkDestroyFramebuffer(V.dev, V.ao_fb, 0); vkDestroyImageView(V.dev, V.ao_view, 0);
+        vkDestroyImage(V.dev, V.ao_img, 0); vkFreeMemory(V.dev, V.ao_mem, 0);
+    }
+    make_image(w, h, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+               VK_IMAGE_ASPECT_COLOR_BIT, &V.ao_img, &V.ao_mem, &V.ao_view);
+    Frame *f = frame();
+    barrier_image(f->upload, V.ao_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                  0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    f->upload_used = 1;
+    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, 0, 0, V.ao_pass1, 1, &V.ao_view, (uint32_t)w, (uint32_t)h, 1};
+    CK(vkCreateFramebuffer(V.dev, &fi, 0, &V.ao_fb));
+    V.ao_w = w; V.ao_h = h;
+}
+
+static void ao_quad(VkRenderPass pass, VkFramebuffer fb, int w, int h, VkPipeline pipe, VkDescriptorSet set, const void *pc) {
+    Frame *f = frame();
+    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, 0, pass, fb, {{0, 0}, {(uint32_t)w, (uint32_t)h}}};
+    vkCmdBeginRenderPass(f->cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
+    VkRect2D sc = {{0, 0}, {(uint32_t)w, (uint32_t)h}};
+    vkCmdSetViewport(f->cmd, 0, 1, &vp);
+    vkCmdSetScissor(f->cmd, 0, 1, &sc);
+    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, V.ao_layout, 0, 1, &set, 0, 0);
+    vkCmdPushConstants(f->cmd, V.ao_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, pc);
+    vkCmdDraw(f->cmd, 3, 1, 0, 0);
+    V.in_pass = 1;                  /* end_pass closes it with its barrier */
+    end_pass();
+}
+
+static void ao_apply(RT *r) {
+    r->z3d = 0;
+    r->ao_frame = V.frame_no;
+    float R = 14.0f, S = 3.5f * g_gpu_settings.ao, fade = 800.0f;   /* view units: a character is ~25 tall */
+    if (g_gpu_ao_dbg[0] > 0) { R = g_gpu_ao_dbg[0]; S = g_gpu_ao_dbg[1]; fade = g_gpu_ao_dbg[2]; }
+    if (!(S > 0) || !(fade > 0)) return;
+    end_pass();
+    ao_init();
+    int aw = (r->pw + 1) / 2, ah = (r->ph + 1) / 2;
+    ao_image(aw, ah);
+    if (!r->ao_fb) {
+        VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, 0, 0, V.ao_pass2, 1, &r->cview, (uint32_t)r->pw, (uint32_t)r->ph, 1};
+        CK(vkCreateFramebuffer(V.dev, &fi, 0, &r->ao_fb));
+    }
+    struct { float k[4], a[4], s[4]; } pc = {{r->zl[0], r->zl[1], r->zl[2], r->zl[3]}, {r->zl[4], r->zl[5], (float)aw, (float)ah}, {R, S, fade, 0}};
+    VkDescriptorSet set = make_set(r->dsview, VK_IMAGE_LAYOUT_GENERAL, V.samplers[4], 0);
+    if (!set) return;
+    ao_quad(V.ao_pass1, V.ao_fb, aw, ah, V.ao_pipe1, set, &pc);
+    float k2[4] = {(float)r->pw, (float)r->ph, (float)V.ao_w, (float)V.ao_h};
+    memcpy(pc.k, k2, sizeof k2);
+    set = make_set(V.ao_view, VK_IMAGE_LAYOUT_GENERAL, V.present_sampler, 0);
+    if (!set) return;
+    ao_quad(V.ao_pass2, r->ao_fb, r->pw, r->ph, V.ao_pipe2, set, &pc);
+}
+
 uint32_t g_gpu_debug_rt;
+int g_gpu_no_mips;
+float g_gpu_relief_dbg[2];
 static VkImageView g_last_view;
 static VkSampler g_last_sampler;
 static VkDescriptorSet g_last_set;
@@ -1253,6 +1431,14 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     int xoff;
     RT *r = get_rt(d->fb_addr, d->fb_stride, d->fb_format, &xoff);
     reinterpret_into(r);
+    /* ambient occlusion: when the 3D scene is complete (its 2D overlay starts,
+       or another pass is about to read it) */
+    if (src_rt && src_rt->z3d >= AO_MIN_DRAWS) ao_apply(src_rt);
+    if (d->ui && r->z3d >= AO_MIN_DRAWS) ao_apply(r);
+    if (!d->ui && d->depth_write && d->zl[6] != 0 && r->stride >= 480 && r->ao_frame != V.frame_no) {
+        memcpy(r->zl, d->zl, sizeof r->zl);
+        r->z3d++;
+    }
     if (V.cur_rt != r || !V.in_pass) {
         end_pass();
         VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, 0, V.rt_pass, r->fb, {{0, 0}, {(uint32_t)r->pw, (uint32_t)r->ph}}};
@@ -1277,10 +1463,10 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
 
     if (depal) set = make_set(depth_src ? src_rt->dsview : src_rt->cview, VK_IMAGE_LAYOUT_GENERAL, V.samplers[sidx], clut_view);
     else if (src_rt) set = rt_set(src_rt, V.samplers[sidx]);
-    else if (view == g_last_view && V.samplers[sidx] == g_last_sampler) set = g_last_set;
-    else set = tex_set(view, V.samplers[sidx]);
+    else if (view == g_last_view && (g_gpu_no_mips ? V.flat_samplers : V.samplers)[sidx] == g_last_sampler) set = g_last_set;
+    else set = tex_set(view, (g_gpu_no_mips ? V.flat_samplers : V.samplers)[sidx]);
     if (!set) return;
-    g_last_view = src_rt ? VK_NULL_HANDLE : view; g_last_sampler = V.samplers[sidx]; g_last_set = set;
+    g_last_view = src_rt ? VK_NULL_HANDLE : view; g_last_sampler = (g_gpu_no_mips ? V.flat_samplers : V.samplers)[sidx]; g_last_set = set;
     vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, V.ge_layout, 0, 1, &set, 0, 0);
 
     float s = r->scale;
@@ -1292,7 +1478,7 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     VkRect2D sc = {{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
     vkCmdSetScissor(f->cmd, 0, 1, &sc);
 
-    struct { uint32_t flags; float aref, amask; uint32_t depal; float texenv[4], fog[4]; float uvs[2], pad2[2]; } pc;
+    struct { uint32_t flags; float aref, amask; uint32_t depal; float texenv[4], fog[4]; float uvs[2], pad2[2]; float light[4], relief[4]; } pc;
     pc.flags = d->flags; pc.aref = d->aref; pc.amask = d->amask;
     if (scaled) {
         /* upscaled art has soft alpha edges and coloured transparent texels;
@@ -1305,6 +1491,12 @@ void gpu_draw(const GpuDraw *d, const GpuVertex *v, int count) {
     pc.depal = d->depal | (src_rt ? (src_rt->format & 3) << 24 : 0);
     memcpy(pc.texenv, d->texenv, 16); memcpy(pc.fog, d->fogcolor, 16);
     pc.uvs[0] = uvscale[0]; pc.uvs[1] = uvscale[1]; pc.pad2[0] = pc.pad2[1] = 0;
+    /* relief: opaque textured 3D surfaces only (not UI, effects or render targets) */
+    float rh = g_gpu_relief_dbg[0] > 0 ? g_gpu_relief_dbg[0] : 0.6f, rk = g_gpu_relief_dbg[0] > 0 ? g_gpu_relief_dbg[1] : g_gpu_settings.relief;
+    if (rk > 0 && (d->flags & GF_TEX) && !d->ui && !src_rt && !depal && !d->blend && d->topology == GPU_TRIANGLES && !(d->flags & GF_CLEAR))
+        pc.flags |= GF_RELIEF;
+    memcpy(pc.light, d->light, 16);
+    pc.relief[0] = rh; pc.relief[1] = rk; pc.relief[2] = pc.relief[3] = 0;
     vkCmdPushConstants(f->cmd, V.ge_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
 
     memcpy(f->vbmap + f->vboff, v, bytes);
@@ -1372,6 +1564,8 @@ void gpu_display(uint32_t addr, uint32_t stride, uint32_t format) {
     addr = (addr & 0x001FFFFFu) | 0x04000000u;
     RT *r = find_rt(addr);
     int use_rt = r && r->drawn_frame == V.frame_no;
+    if (use_rt && r->z3d >= AO_MIN_DRAWS) ao_apply(r);     /* a frame with no 2D overlay */
+    for (int i = 0; i < MAX_RT; i++) V.rt[i].z3d = 0;
     if (g_gpu_debug_rt) { RT *d = find_rt(g_gpu_debug_rt); if (d) { r = d; use_rt = 1; } }
     if (!use_rt) upload_display(addr, stride ? stride : 512, format);
 

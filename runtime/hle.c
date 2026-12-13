@@ -173,6 +173,45 @@ static int alloc_fd(void) {
     return -1;
 }
 
+/* The level being played: the last *.kxn the game opened out of an XPK
+   archive, e.g. "geez/1qs_g01a.kxn" (the hub) or "geez/1gz_g01a.kxn". The game
+   reads archives by raw sector, so the name comes from the archive's index
+   (0x0C: count * 0x80-byte entries, name[64] then start sector at +0x48). */
+char g_hle_level[64];
+static struct { char path[512]; uint32_t n; uint8_t *idx; } g_xpk[8];
+
+static void xpk_note_level(int fd, const char *path, int64_t base) {
+    size_t len = strlen(path);
+    if (len < 4 || strcmp(path + len - 4, ".xpk")) return;
+    int k = 0;
+    while (k < 8 && g_xpk[k].idx && strcmp(g_xpk[k].path, path)) k++;
+    if (k == 8) return;
+    if (!g_xpk[k].idx) {
+        uint8_t hdr[12];
+        if (pread(fd, hdr, 12, 0) != 12 || memcmp(hdr, "XPK0100", 8)) return;
+        uint32_t n; memcpy(&n, hdr + 8, 4);
+        if (n == 0 || n > 65536) return;
+        uint8_t *idx = malloc((size_t)n * 0x80);
+        if (!idx) return;
+        if (pread(fd, idx, (size_t)n * 0x80, 12) != (ssize_t)((size_t)n * 0x80)) { free(idx); return; }
+        snprintf(g_xpk[k].path, sizeof g_xpk[k].path, "%s", path);
+        g_xpk[k].n = n; g_xpk[k].idx = idx;
+    }
+    uint32_t sector = (uint32_t)(base / 2048);
+    for (uint32_t i = 0; i < g_xpk[k].n; i++) {
+        const uint8_t *e = g_xpk[k].idx + (size_t)i * 0x80;
+        uint32_t st; memcpy(&st, e + 0x48, 4);
+        if (st != sector) continue;
+        char name[65]; memcpy(name, e, 64); name[64] = 0;
+        size_t nl = strlen(name);
+        if (nl > 4 && !strcmp(name + nl - 4, ".kxn") && strcmp(name, g_hle_level)) {
+            snprintf(g_hle_level, sizeof g_hle_level, "%s", name);
+            fprintf(stderr, "[level] %s\n", g_hle_level);
+        }
+        return;
+    }
+}
+
 static int io_open(const char *gp, uint32_t flags) {
     char path[512];
     int64_t base = 0, limit = -1;
@@ -199,6 +238,7 @@ static int io_open(const char *gp, uint32_t flags) {
     snprintf(g_files[id].path, sizeof g_files[id].path, "%s", path);
     g_hle_stats.files_opened++;
     if (g_hle.verbose) fprintf(stderr, "[io] open %s -> fd %d\n", gp, id);
+    if (lbn && base) xpk_note_level(fd, path, base);
     return id;
 }
 
@@ -556,6 +596,7 @@ H(DisplaySetFrameBuf) {
         snprintf(dir, sizeof dir, "%s/..", g_hle.save_root);
         gpu_display(A0, A1, A2);
         ge_frame_end(dir);
+        { void cam_frame(const char *); cam_frame(dir); }
     }
     RET(0);
 }
@@ -1063,7 +1104,7 @@ static const HleFunc k_funcs[] = {
 
 static const HleFunc **g_by_import;     /* import index -> handler (0 = unimplemented) */
 static unsigned char *g_seen;
-HleInput g_hle_input = {0, 0x80, 0x80, 0};
+HleInput g_hle_input = {0, 0x80, 0x80, 0, 0, 0};
 
 void hle_init(void) {
     load_lbn_map();

@@ -17,7 +17,8 @@ typedef struct {
 
 /* PSP button bits (PSP_CTRL_*) and analog stick, written by the host input layer */
 /* latched: buttons pressed since the game last read the pad, so taps shorter than a frame still count */
-typedef struct { uint32_t buttons; uint8_t lx, ly; uint32_t latched; } HleInput;
+/* rx, ry: right stick (-1..1), not a PSP input: drives the camera */
+typedef struct { uint32_t buttons; uint8_t lx, ly; uint32_t latched; float rx, ry; } HleInput;
 
 extern HleConfig g_hle;
 extern HleStats g_hle_stats;
